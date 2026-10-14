@@ -45,7 +45,12 @@ export class BleProbe extends EventTarget {
         throw error;
       }
       this.status = 'Connected'; this.changed();
-    } catch (error) { this.status = 'Disconnected'; this.changed(); throw error; }
+    } catch (error) {
+      this.status = 'Disconnected'; this.changed();
+      // The chooser was closed without picking a device (often because a sleeping scale never appeared in it).
+      if (error instanceof DOMException && error.name === 'NotFoundError') throw new Error('沒有選到體脂計。請先輕踩體脂計讓螢幕亮起來，再按「開始量測」，並在清單中選擇 TNT_BW 開頭的裝置。');
+      throw error;
+    }
   }
   private skipKnown = false;
   private async knownDevice(namePrefix: string): Promise<BluetoothDevice | undefined> {
