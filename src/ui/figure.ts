@@ -9,19 +9,20 @@ export type SegmentKey = keyof BodyComposition['segments'];
 export const segmentNames: Record<SegmentKey, string> = { rightArm: '右手', leftArm: '左手', trunk: '軀幹', rightLeg: '右腳', leftLeg: '左腳' };
 
 const mirror = (d: string) => d.replace(/(-?\d+(?:\.\d+)?),(-?\d+(?:\.\d+)?)/g, (_, x, y) => `${200 - Number(x)},${y}`);
-const rightArm = 'M65,88 C56,91 51,100 49,115 C47,132 45,149 43,166 C41,184 38,202 36,218 C34,227 34,237 38,243 C40,247 45,247 47,242 C50,236 50,227 49,219 C52,202 55,184 58,167 C61,152 65,139 70,129 C69,115 67,101 65,88 Z';
-const rightLeg = 'M67,223 C77,232 87,239 97,245 C96,272 94,300 92,326 C93,345 92,364 89,382 C88,391 87,398 87,404 C88,412 86,419 80,421 C73,423 64,422 59,418 C56,414 59,408 66,403 C69,400 71,395 71,388 C68,369 65,349 67,330 C65,300 63,267 65,241 C65,233 66,227 67,223 Z';
+const rightArm = 'M66,104 C56,109 49,122 43,138 C37,153 33,165 34,173 C35,180 41,184 47,182 C52,180 54,173 56,164 C58,154 60,145 61,136 C62,126 63,115 66,104 Z';
+const rightLeg = 'M60,246 C69,257 82,261 94,261 C95,290 94,322 92,354 C91,372 90,388 89,398 C89,406 84,412 75,412 C64,412 56,408 55,402 C54,396 59,391 63,387 C62,368 60,342 59,314 C58,286 58,262 60,246 Z';
 const paths: Record<SegmentKey, string> = {
   rightArm, leftArm: mirror(rightArm), rightLeg, leftLeg: mirror(rightLeg),
-  trunk: 'M85,76 C77,78 70,82 65,88 C67,101 69,115 70,129 C72,147 73,163 72,178 C71,194 67,208 67,223 C77,232 88,241 100,246 C112,241 123,232 133,223 C133,208 129,194 128,178 C127,163 128,147 130,129 C131,115 133,101 135,88 C130,82 123,78 115,76 Q100,82 85,76 Z',
+  trunk: 'M86,94 C77,95 70,98 66,104 C63,115 62,126 61,136 C59,158 56,184 55,210 C55,228 57,239 60,246 C69,257 84,262 100,262 C116,262 131,257 140,246 C143,239 145,228 145,210 C144,184 141,158 139,136 C138,126 137,115 134,104 C130,98 123,95 114,94 Q100,101 86,94 Z',
 };
-const headPath = 'M100,14 C88,14 81,22 81,35 C81,46 85,55 91,60 C91,67 90,72 85,76 Q100,82 115,76 C110,72 109,67 109,60 C115,55 119,46 119,35 C119,22 112,14 100,14 Z';
+const neckPath = 'M90,84 L90,99 Q100,104 110,99 L110,84 Z';
+const headPath = 'M100,20 C76,20 63,34 63,56 C63,76 77,90 100,90 C123,90 137,76 137,56 C137,34 124,20 100,20 Z';
 
 // Label cards beside each segment, and the body-center x where their horizontal leader line anchors (viewBox 300×440, body offset +50).
 const callouts: Record<SegmentKey, { box: [number, number]; toX: number }> = {
-  rightArm: { box: [4, 166], toX: 96 }, leftArm: { box: [218, 166], toX: 204 },
-  trunk: { box: [150, 114], toX: 150 },
-  rightLeg: { box: [4, 296], toX: 129 }, leftLeg: { box: [218, 296], toX: 171 },
+  rightArm: { box: [4, 98], toX: 104 }, leftArm: { box: [218, 98], toX: 196 },
+  trunk: { box: [150, 176], toX: 150 },
+  rightLeg: { box: [4, 296], toX: 126 }, leftLeg: { box: [218, 296], toX: 174 },
 };
 
 export interface FigureOptions {
@@ -31,7 +32,7 @@ export interface FigureOptions {
   whole?: { fatPct: number | null; fatKg: number | null };
   colors?: Partial<Record<'above' | 'standard' | 'below' | 'unknown' | 'fat' | 'skin', string>>;
 }
-const palette = { above: '#2f8f6f', standard: '#8fbfaa', below: '#e0a35a', unknown: '#d5ddd9', fat: '#d9a77c', skin: '#dce6e1' };
+const palette = { above: '#2f8f6f', standard: '#8fbfaa', below: '#e0a35a', unknown: '#d5ddd9', fat: '#d9a77c', skin: '#f5ebe0' };
 // TANITA publishes no range for its muscle score, so colour only follows its sign.
 const scoreTone = (s: number | null) => s === null ? 'unknown' : s > 0 ? 'above' : s < 0 ? 'below' : 'standard';
 
@@ -58,31 +59,35 @@ export function figureSvg(segments: Record<SegmentKey, Segment>, options: Figure
   const fill = (k: SegmentKey) => options.mode === 'fat' ? c.fat : c[scoreTone(segments[k].muscleScore)];
   const order: SegmentKey[] = ['rightArm', 'leftArm', 'rightLeg', 'leftLeg', 'trunk'];
   const body = order.map(k => `<path d="${paths[k]}" fill="${fill(k)}"><title>${segmentNames[k]}：${value(segments[k])}</title></path>`
-    + `<path d="${paths[k]}" fill="url(#${sheenId})" stroke="#ffffff" stroke-width="2.8" stroke-linejoin="round" stroke-linecap="round" pointer-events="none"/>`).join('');
+    + `<path d="${paths[k]}" fill="url(#${sheenId})" stroke="#ffffff" stroke-width="3" stroke-linejoin="round" stroke-linecap="round" pointer-events="none"/>`).join('');
+  const head = `<circle cx="63" cy="57" r="6.5" fill="${c.skin}" stroke="#d8cfc4" stroke-width="1.8"/>`
+    + `<circle cx="137" cy="57" r="6.5" fill="${c.skin}" stroke="#d8cfc4" stroke-width="1.8"/>`
+    + `<path d="${headPath}" fill="${c.skin}"/><path d="${headPath}" fill="url(#${headId})" stroke="#d8cfc4" stroke-width="1.8" stroke-linejoin="round" pointer-events="none"/>`;
   const fatKgs = segmentFatKgs(segments, options.whole?.fatKg ?? null);
   const labels = keys.map(k => {
     const fat = options.mode === 'fat', kg = fat ? fatKgs[k] : null, trunk = k === 'trunk';
-    const { box: [x, y], toX } = callouts[k], w = trunk ? 96 : 78, h = fat ? 66 : 50;
+    const { box: [x, baseY], toX } = callouts[k], w = trunk ? 96 : 78, h = fat ? 68 : 52;
+    const y = trunk && !fat ? baseY + 4 : baseY;
     const bx = trunk ? x - w / 2 : x, midY = y + h / 2;
-    const leader = trunk ? '' : `<line x1="${k.startsWith('right') ? bx + w : bx}" y1="${midY}" x2="${toX}" y2="${midY}" stroke="#89a89c" stroke-width="1.4" stroke-linecap="round"/>`
-      + `<circle cx="${toX}" cy="${midY}" r="3.4" fill="#ffffff" stroke="#3e5c54" stroke-width="1.6"/><circle cx="${toX}" cy="${midY}" r="1.2" fill="#123530"/>`;
-    return `${leader}<rect x="${bx}" y="${y + 1.5}" width="${w}" height="${h}" rx="10" fill="#123530" fill-opacity="0.06"/>`
-      + `<rect x="${bx}" y="${y}" width="${w}" height="${h}" rx="10" fill="#ffffff" fill-opacity="${trunk ? 0.94 : 0.98}" stroke="#cde0d6" stroke-width="1.2"/>`
-      + `<text x="${bx + w / 2}" y="${y + 18}" text-anchor="middle" font-size="11.5" font-weight="600" fill="#3e5c54">${trunk ? '軀幹（含頭頸）' : segmentNames[k]}</text>`
-      + `<text x="${bx + w / 2}" y="${y + 38.5}" text-anchor="middle" font-size="15.5" font-weight="700" fill="#123530">${value(segments[k])}</text>`
-      + (fat ? `<text x="${bx + w / 2}" y="${y + 56}" text-anchor="middle" font-size="11.5" font-weight="600" fill="#9a5418">約 ${kg === null ? '—' : kg.toFixed(2)} kg</text>` : '');
+    const leader = trunk ? '' : `<line x1="${k.startsWith('right') ? bx + w : bx}" y1="${midY}" x2="${toX}" y2="${midY}" stroke="#89a89c" stroke-width="1.5" stroke-linecap="round"/>`
+      + `<circle cx="${toX}" cy="${midY}" r="3.6" fill="#ffffff" stroke="#3e5c54" stroke-width="1.6"/><circle cx="${toX}" cy="${midY}" r="1.3" fill="#123530"/>`;
+    return `${leader}<rect x="${bx}" y="${y + 1.5}" width="${w}" height="${h}" rx="12" fill="#123530" fill-opacity="0.06"/>`
+      + `<rect x="${bx}" y="${y}" width="${w}" height="${h}" rx="12" fill="#ffffff" fill-opacity="${trunk ? 0.95 : 0.98}" stroke="#cde0d6" stroke-width="1.2"/>`
+      + `<text x="${bx + w / 2}" y="${y + 18.5}" text-anchor="middle" font-size="11.5" font-weight="600" fill="#3e5c54">${trunk ? '軀幹（含頭頸）' : segmentNames[k]}</text>`
+      + `<text x="${bx + w / 2}" y="${y + 39.5}" text-anchor="middle" font-size="16" font-weight="700" fill="#123530">${value(segments[k])}</text>`
+      + (fat ? `<text x="${bx + w / 2}" y="${y + 57.5}" text-anchor="middle" font-size="11.5" font-weight="600" fill="#9a5418">約 ${kg === null ? '—' : kg.toFixed(2)} kg</text>` : '');
   }).join('')
-    + (options.mode === 'fat' && options.whole ? `<rect x="4" y="5.5" width="90" height="74" rx="10" fill="#9a5418" fill-opacity="0.08"/>`
-      + `<rect x="4" y="4" width="90" height="74" rx="10" fill="#fdf4ea" stroke="#e5c5a2" stroke-width="1.2"/>`
-      + `<text x="49" y="21" text-anchor="middle" font-size="11.5" font-weight="600" fill="#8f4c14">全身體脂</text>`
-      + `<text x="49" y="43" text-anchor="middle" font-size="15.5" font-weight="700" fill="#123530">${options.whole.fatPct === null ? '—' : options.whole.fatPct.toFixed(1) + ' %'}</text>`
-      + `<text x="49" y="64" text-anchor="middle" font-size="15.5" font-weight="700" fill="#123530">${options.whole.fatKg === null ? '—' : options.whole.fatKg.toFixed(1) + ' kg'}</text>` : '');
-  const defs = `<defs><linearGradient id="${sheenId}" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#ffffff" stop-opacity="0.24"/><stop offset="45%" stop-color="#ffffff" stop-opacity="0.04"/><stop offset="100%" stop-color="#123530" stop-opacity="0.09"/></linearGradient>`
-    + `<linearGradient id="${headId}" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#ffffff" stop-opacity="0.28"/><stop offset="100%" stop-color="#123530" stop-opacity="0.08"/></linearGradient></defs>`;
+    + (options.mode === 'fat' && options.whole ? `<rect x="4" y="5.5" width="90" height="76" rx="12" fill="#9a5418" fill-opacity="0.08"/>`
+      + `<rect x="4" y="4" width="90" height="76" rx="12" fill="#fdf4ea" stroke="#e5c5a2" stroke-width="1.2"/>`
+      + `<text x="49" y="21.5" text-anchor="middle" font-size="11.5" font-weight="600" fill="#8f4c14">全身體脂</text>`
+      + `<text x="49" y="44" text-anchor="middle" font-size="16" font-weight="700" fill="#123530">${options.whole.fatPct === null ? '—' : options.whole.fatPct.toFixed(1) + ' %'}</text>`
+      + `<text x="49" y="65.5" text-anchor="middle" font-size="16" font-weight="700" fill="#123530">${options.whole.fatKg === null ? '—' : options.whole.fatKg.toFixed(1) + ' kg'}</text>` : '');
+  const defs = `<defs><linearGradient id="${sheenId}" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#ffffff" stop-opacity="0.24"/><stop offset="45%" stop-color="#ffffff" stop-opacity="0.04"/><stop offset="100%" stop-color="#123530" stop-opacity="0.08"/></linearGradient>`
+    + `<linearGradient id="${headId}" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#ffffff" stop-opacity="0.32"/><stop offset="100%" stop-color="#c9a88c" stop-opacity="0.1"/></linearGradient></defs>`;
   return `<svg viewBox="0 0 300 440" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="${options.mode === 'muscle' ? '部位肌肉量' : '部位體脂率'}人形圖" font-family="'Noto Sans TC','Microsoft JhengHei','PingFang TC',sans-serif">${defs}`
-    + `<g transform="translate(50 0)"><ellipse cx="100" cy="427" rx="46" ry="5" fill="#123530" opacity="0.07"/>`
-    + `<path d="${headPath}" fill="${c.skin}"/><path d="${headPath}" fill="url(#${headId})" stroke="#ffffff" stroke-width="2.5" stroke-linejoin="round" pointer-events="none"/>`
-    + `${body}</g>${labels}</svg>`;
+    + `<g transform="translate(50 0)"><ellipse cx="100" cy="417" rx="54" ry="7" fill="#123530" opacity="0.06"/>`
+    + `<path d="${neckPath}" fill="${c.skin}" stroke="#d8cfc4" stroke-width="1.4" stroke-linejoin="round"/>`
+    + `${body}${head}</g>${labels}</svg>`;
 }
 
 export function figureLegend(mode: 'muscle' | 'fat'): string {
