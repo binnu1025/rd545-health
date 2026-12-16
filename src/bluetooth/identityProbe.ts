@@ -51,11 +51,11 @@ export async function identifyScale(probe:BleProbe, appUuid:string, measure:bool
   async function request(command:number,payload:Uint8Array, timeoutMs=8000, acceptStatus=false):Promise<Uint8Array>{
     const assembler=new ExperimentalAssembler();
     let finish:(value:Uint8Array)=>void=()=>{},fail:(error:Error)=>void=()=>{};
-    const response=new Promise<Uint8Array>((resolve,reject)=>{finish=resolve;fail=error=>{verifiedSessions.delete(probe);reject(error);};});
+    const response=new Promise<Uint8Array>((resolve,reject)=>{finish=resolve;fail=error=>{reject(error);};});
     // Mark handled while sequential writes are still in flight.
     void response.catch(()=>{});
     const onValue=()=>{try{if(!rx!.value)return;const v=rx!.value;const frame=assembler.push(new Uint8Array(v.buffer,v.byteOffset,v.byteLength));if(frame){if((frame[2]*256+frame[3])!==(command|0x8000))throw Error('收到非預期回覆，已停止');if(frame[4]!==0&&!acceptStatus)throw Error(`${commandNames[command]??'未知命令'}（0x${command.toString(16).padStart(4,"0")}）：${statusNames[frame[4]]??'設備狀態'}（${frame[4]}），已停止`);finish(frame);}}catch(e){fail(e instanceof Error?e:Error(String(e)));}};
-    const disconnected=()=>fail(Error('设备已斷線'));
+    const disconnected=()=>{verifiedSessions.delete(probe);fail(Error('體脂計已斷線，請輕踩喚醒螢幕後再試一次'));};
     rx!.addEventListener('characteristicvaluechanged',onValue);
     probe.device?.addEventListener('gattserverdisconnected',disconnected);
     const timer=setTimeout(()=>fail(new ReplyTimeout(`${commandNames[command]??'未知命令'}（0x${command.toString(16).padStart(4,'0')}）：等待回覆逾時，已停止`)),timeoutMs);
@@ -91,9 +91,12 @@ export async function identifyScale(probe:BleProbe, appUuid:string, measure:bool
   if(measure==='profile')return profile?'已讀取體脂計裡的個人資料。':'已連線，但無法解讀體脂計裡的個人資料。';
   const family=measure===true?hooks.measureFor:undefined;
   const measureAndRead=async():Promise<string>=>{
+    const measureStartedAt=measure===true?Date.now():0;
     if(measure!=='stored'){
       hooks.stage?.('stand');
-      progress('正在要求設備開始測量。請等體脂計顯示可測量後，依設備提示操作；若資料不是本人，請勿站上。');
+      progress(family
+        ?`已切換為 ${family.name} 的資料，請 ${family.name} 赤腳站上體脂計並握緊手把`
+        :'正在要求設備開始測量。請等體脂計顯示可測量後，依設備提示操作；若資料不是本人，請勿站上。');
       await request(0x2010,Uint8Array.of(0),180000);
       hooks.stage?.('read');
       progress('設備回報量測完成，正在取得結果…');
@@ -120,6 +123,14 @@ export async function identifyScale(probe:BleProbe, appUuid:string, measure:bool
     }
     if(!results.length)throw Error(`取得測量結果（0x3010）：${total} 筆皆無法讀取：${skipped.join('、')}，已停止`);
     const latest=results.reduce((a,b)=>b.measuredAt>a.measuredAt?b:a);
+    if(measure===true){
+      if(family&&latest.detail?.heightCm!=null&&Math.abs(latest.detail.heightCm-family.heightCm)>0.05){
+        throw Error(`未取得 ${family.name} 的有效量測結果（體脂計最新紀錄身高為 ${latest.detail.heightCm} cm，與 ${family.name} 的 ${family.heightCm} cm 不符），已略過舊紀錄，請重新量測`);
+      }
+      if(skipped.length>0&&latest.measuredAt.getTime()<measureStartedAt-5000){
+        throw Error(`本次量測未產生有效結果（${skipped.join('、')}），體脂計中僅有先前紀錄，請重新量測`);
+      }
+    }
     const others=results.filter(r=>r!==latest).map(r=>formatTaipei(r.measuredAt));
     onResult(latest,formatTaipei(latest.measuredAt),profile);
     return [latest.notice,`量測時間：${formatTaipei(latest.measuredAt)}（台北時間）`,...latest.metrics.map(m=>`${m.label}：${m.value} ${m.unit}`),

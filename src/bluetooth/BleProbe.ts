@@ -10,7 +10,12 @@ export class BleProbe extends EventTarget {
   startedAt = new Date().toISOString();
   connectionGeneration = 0;
   private changed = () => this.dispatchEvent(new Event('change'));
-  private disconnected = () => { this.cleanup(); this.status = 'Disconnected'; this.changed(); };
+  private disconnectListener?: { device: BluetoothDevice; handler: EventListener };
+  private detachDisconnectListener() {
+    if (!this.disconnectListener) return;
+    this.disconnectListener.device.removeEventListener('gattserverdisconnected', this.disconnectListener.handler);
+    this.disconnectListener = undefined;
+  }
   private cleanup() {
     this.connectionGeneration++;
     this.subscriptions.forEach((handler, key) => this.characteristics.get(key)?.removeEventListener('characteristicvaluechanged', handler));
@@ -30,22 +35,44 @@ export class BleProbe extends EventTarget {
       // Must run directly in a user gesture. No guessed service identifiers.
       const device = known ?? await navigator.bluetooth.requestDevice(namePrefix
         ? { filters: [{ namePrefix }], optionalServices } : { acceptAllDevices: true, optionalServices });
-      this.device?.removeEventListener('gattserverdisconnected', this.disconnected);
+      this.detachDisconnectListener();
       this.device = device; this.services = []; this.logger.clear(); this.startedAt = new Date().toISOString();
-      device.addEventListener('gattserverdisconnected', this.disconnected);
       if (!device.gatt) throw new Error('此設備沒有可用的 GATT server。');
       const gatt = device.gatt;
       try {
         if (!known) await gatt.connect();
-        else await Promise.race([gatt.connect(), new Promise((_, reject) => setTimeout(() => { gatt.disconnect(); reject(new Error('timeout')); }, 10000))]);
+        else {
+          let timer: ReturnType<typeof setTimeout> | undefined;
+          try {
+            await Promise.race([
+              gatt.connect(),
+              new Promise((_, reject) => { timer = setTimeout(() => { gatt.disconnect(); reject(new Error('timeout')); }, 10000); }),
+            ]);
+          } finally {
+            clearTimeout(timer);
+          }
+        }
       }
       catch (error) {
         // A remembered device that is asleep or out of range: forget the shortcut for this visit so the next tap opens the chooser.
         if (known) { this.skipKnown = true; throw new Error('無法直接連上之前配對過的體脂計（可能還在休眠或不在附近）。請讓體脂計顯示畫面後再按一次，這次會出現選擇清單。'); }
         throw error;
       }
-      this.status = 'Connected'; this.changed();
+      this.status = 'Connected';
+      const gen = this.connectionGeneration;
+      const handler: EventListener = () => {
+        if (this.device !== device || this.connectionGeneration !== gen || device.gatt?.connected) return;
+        this.detachDisconnectListener();
+        this.cleanup();
+        this.status = 'Disconnected';
+        this.changed();
+      };
+      this.detachDisconnectListener();
+      device.addEventListener('gattserverdisconnected', handler);
+      this.disconnectListener = { device, handler };
+      this.changed();
     } catch (error) {
+      this.detachDisconnectListener();
       this.status = 'Disconnected'; this.changed();
       // The chooser was closed without picking a device (often because a sleeping scale never appeared in it).
       if (error instanceof DOMException && error.name === 'NotFoundError') throw new Error('沒有選到體脂計。請先輕踩體脂計讓螢幕亮起來，再按「開始量測」，並在清單中選擇 TNT_BW 開頭的裝置。');
@@ -57,7 +84,7 @@ export class BleProbe extends EventTarget {
     if (this.skipKnown || typeof navigator.bluetooth.getDevices !== 'function') return undefined;
     try { return (await navigator.bluetooth.getDevices()).find(d => d.name?.startsWith(namePrefix)); } catch { return undefined; }
   }
-  disconnect() { this.device?.gatt?.disconnect(); this.cleanup(); this.status = 'Disconnected'; this.changed(); }
+  disconnect() { this.detachDisconnectListener(); this.device?.gatt?.disconnect(); this.cleanup(); this.status = 'Disconnected'; this.changed(); }
   async enumerate() {
     const server = this.device?.gatt;
     if (!server?.connected) throw new Error('請先連線。');
