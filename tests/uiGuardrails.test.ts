@@ -7,8 +7,11 @@ import {
   measureButtonLabel,
   nextPersonHint,
   pendingRecordsKey,
+  PILL_SWITCHER_MAX,
   removePendingRecords,
+  shouldUsePillSwitcher,
 } from '../src/ui/app';
+import { kpiDeltaText } from '../src/ui/bodyFigure';
 import { clampTipLeft, PRIMARY_METRIC_COUNT } from '../src/ui/trendChart';
 
 function memoryStorage() {
@@ -65,6 +68,22 @@ describe('UI measurement guardrails', () => {
     expect(measureButtonLabel({ 姓名: '小明' })).toBe('開始量測（小明）');
     expect(measureButtonLabel(null)).toBe('開始量測');
     expect(nextPersonHint).toContain('要量下一位請先切換上方量測者');
+  });
+
+  it('uses pill switcher for up to 6 people and falls back to grouped select above 6', () => {
+    expect(PILL_SWITCHER_MAX).toBe(6);
+    expect(shouldUsePillSwitcher(0)).toBe(false);
+    expect(shouldUsePillSwitcher(1)).toBe(true);
+    expect(shouldUsePillSwitcher(6)).toBe(true);
+    expect(shouldUsePillSwitcher(7)).toBe(false);
+  });
+
+  it('formats KPI delta text against previous measurement', () => {
+    expect(kpiDeltaText(65.0, 65.4, 1, 'kg')).toBe('比上次 ▼0.4 kg');
+    expect(kpiDeltaText(22.5, 22.0, 1, '%')).toBe('比上次 ▲0.5 %');
+    expect(kpiDeltaText(10.0, 10.0, 1, '等級')).toBe('與上次相同');
+    expect(kpiDeltaText(65.0, null, 1, 'kg')).toBe('');
+    expect(kpiDeltaText(null, 65.0, 1, 'kg')).toBe('');
   });
 });
 

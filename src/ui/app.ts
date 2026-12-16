@@ -5,7 +5,7 @@ import { ageAt, type ScaleProfile } from '../bluetooth/userProfile';
 import { isSignedIn, NeedsSignIn, pickSpreadsheet, prepareGoogle, rememberedEmail, signedInEmail, signIn, signOut } from '../google/googleAuth';
 import { adopt, deletePerson, deleteRecord, findOrCreate, load, moveRecord, savePerson, saveRecords, saveSetting, spreadsheetUrl, untag, type Store } from '../google/sheetStore';
 import { fromRecord, loadSelectedPerson, saveSelectedPerson, toRecord, type Person, type SheetRecord } from '../storage/sheetClient';
-import { renderBodyComposition, type ReportProfile } from './bodyFigure';
+import { renderBodyComposition, renderHeroKpis, renderSegmentSection, renderWholeBodySection, type ReportProfile } from './bodyFigure';
 import { renderTrend } from './trendChart';
 import { exportReport } from '../report/report';
 
@@ -63,6 +63,9 @@ export function extractRestoreWarning(text: string): string | null {
   return line?.trim() || null;
 }
 export const measureButtonLabel = (person: { 姓名: string } | null | undefined) => person ? `開始量測（${person.姓名}）` : '開始量測';
+export const PILL_SWITCHER_MAX = 6;
+export const shouldUsePillSwitcher = (count: number) => count > 0 && count <= PILL_SWITCHER_MAX;
+type ResultTab = 'detail' | 'figure' | 'trend';
 
 interface WakeLockHandle { release(): Promise<void> }
 function requestWakeLock(): Promise<WakeLockHandle | null> {
@@ -93,7 +96,7 @@ export function mountApp(root: HTMLElement, probe: BleProbe, run: Run, notify?: 
   root.prepend(section);
   let store: Store | null = null, offline = false, offlineSavedAt = '', needIdentity = false, askFamilyConsent = false, uuid = '', selectedId = loadSelectedPerson(), message = '', busy = false;
   let scaleProfile: ScaleProfile | null = null, stage: string | null = null, fresh: HTMLElement | null = null;
-  let restoreWarning = '', exportMessage = '';
+  let restoreWarning = '', exportMessage = '', activeTab: ResultTab = 'detail';
   const people = () => store?.people ?? [];
   const selected = () => people().find(p => p.id === selectedId) ?? null;
   const owner = () => people().find(isOwner) ?? null;
@@ -292,44 +295,65 @@ export function mountApp(root: HTMLElement, probe: BleProbe, run: Run, notify?: 
       : pendingCount
         ? `<div class="warn auth-banner"><p>尚有 ${pendingCount} 筆量測結果暫存在這台裝置尚未存到試算表。</p><button type="button" data-act="retry-save" ${busy ? 'disabled' : ''}>重試存檔</button></div>`
         : '';
-    const picker = people().length
-      ? `<label>量測者<select data-field="person" ${busy ? 'disabled' : ''}>${groups.map(g => `<optgroup label="${esc(g)}">${people().filter(x => x.群組 === g).map(x =>
+    const usePills = shouldUsePillSwitcher(people().length);
+    const switcherControl = usePills
+      ? `<div class="person-switcher">
+          <div class="person-switcher-head"><span class="switcher-label">量測者</span>${!offline && person ? `<button type="button" class="link edit-person-link" data-act="edit" ${busy ? 'disabled' : ''}>編輯資料</button>` : ''}</div>
+          <div class="person-pills" role="group" aria-label="選擇量測者">${people().map(x =>
+            `<button type="button" class="person-pill" data-person-id="${esc(x.id)}" aria-pressed="${x.id === person?.id ? 'true' : 'false'}" ${busy ? 'disabled' : ''}><span>${esc(x.姓名)}</span>${isOwner(x) ? '<span class="owner-tag">本人</span>' : ''}</button>`).join('')}${offline ? '' : `<button type="button" class="person-pill person-pill-add" data-act="add" ${busy ? 'disabled' : ''}>＋ 新增</button>`}</div>
+        </div>`
+      : `<label class="person-select-label">量測者<select data-field="person" ${busy ? 'disabled' : ''}>${groups.map(g => `<optgroup label="${esc(g)}">${people().filter(x => x.群組 === g).map(x =>
           `<option value="${esc(x.id)}" ${x.id === person?.id ? 'selected' : ''}>${esc(x.姓名)}${isOwner(x) ? '（本人）' : ''}</option>`).join('')}</optgroup>`).join('')}</select></label>
-        ${offline ? '' : `<div class="person-actions">${person ? `<button type="button" class="link" data-act="edit" ${busy ? 'disabled' : ''}>編輯資料</button>` : ''}<button type="button" class="link" data-act="add" ${busy ? 'disabled' : ''}>＋ 新增家人</button></div>`}
+        ${offline ? '' : `<div class="person-actions">${person ? `<button type="button" class="link" data-act="edit" ${busy ? 'disabled' : ''}>編輯資料</button>` : ''}<button type="button" class="link" data-act="add" ${busy ? 'disabled' : ''}>＋ 新增家人</button></div>`}`;
+    const picker = people().length
+      ? `${switcherControl}
         ${person && !complete(person) ? `<p class="warn">${esc(person.姓名)} 的資料不完整（${missing(person).join('、')}），無法依性別年齡判定標準。請按「編輯資料」補上。</p>` : ''}
-        ${person ? `<form class="add" data-form="edit" hidden>${personFields(person, groups)}<button type="submit">儲存</button>${person.體脂計本人 === 'true' ? '' : `<button type="button" class="quiet danger" data-act="delete-person">刪除 ${esc(person.姓名)}</button>`}</form>` : ''}
-        <form class="add" data-form="member" hidden>${personFields({ 群組: groups[0] ?? '家人' }, groups)}<button type="submit">新增</button></form>`
+        ${person ? `<form class="add" data-form="edit" hidden>${personFields(person, groups)}<div class="form-actions"><button type="submit">儲存</button>${person.體脂計本人 === 'true' ? '' : `<button type="button" class="quiet danger" data-act="delete-person">刪除 ${esc(person.姓名)}</button>`}</div></form>` : ''}
+        <form class="add" data-form="member" hidden>${personFields({ 群組: groups[0] ?? '家人' }, groups)}<div class="form-actions"><button type="submit">新增</button></div></form>`
       : `<div class="import"><h3>先新增你自己</h3><p class="hint">填好之後就能開始量測。${uuid ? '體脂計在旁邊的話，可以按「從體脂計讀取」自動帶入性別、生日與身高。' : ''}</p>
         ${uuid && !p ? `<button class="secondary" data-act="profile" ${busy ? 'disabled' : ''}>從體脂計讀取</button>` : ''}
         <form class="add" data-form="owner">${personFields({ 群組: '家人', 性別: p?.sex, 出生日期: p ? p.birthDate.toISOString().slice(0, 10) : '', 身高cm: p ? String(p.heightCm) : '' }, [])}
           <button type="submit" ${busy ? 'disabled' : ''}>完成</button></form></div>`;
-    section.innerHTML = `<div class="heading"><h2>你的紀錄</h2><span class="badge">${offline ? '離線' : esc(accountEmail())}</span></div>
+    section.innerHTML = `<div class="heading app-heading"><h2>你的紀錄</h2><span class="badge account-badge">${offline ? '離線模式' : esc(accountEmail())}</span></div>
       ${offline ? `<p class="warn">目前沒有網路，顯示 ${esc(offlineSavedAt)} 存在這台裝置上的資料，只能查看。連上網路後重新整理即可量測與存檔。</p>` : ''}
       ${authOrPendingBanner}
       ${restoreWarning ? `<p class="warn">${esc(restoreWarning)}</p>` : ''}
       ${picker}
       ${!offline && people().length && !hasBluetooth ? noBluetoothBox() : ''}
-      ${!offline && people().length && hasBluetooth ? `<button class="big measure" data-act="measure" ${busy || !canMeasure ? 'disabled' : ''}>${esc(measureButtonLabel(person))}</button>
-      ${person && !isOwner(person) && canMeasure ? `<p class="hint">替 ${esc(person.姓名)} 量測時，會把他的生日、性別、身高暫時寫入體脂計，量完自動改回你的資料。</p>` : ''}
-      ${canMeasure && !busy ? `<p class="hint">先輕踩一下體脂計，讓螢幕亮起來（體脂計休眠時藍牙找不到它），再按「${esc(measureButtonLabel(person))}」。</p>` : ''}
+      ${!offline && people().length && hasBluetooth ? `<div class="measure-panel"><button class="big measure" data-act="measure" ${busy || !canMeasure ? 'disabled' : ''}>${esc(measureButtonLabel(person))}</button>
+      ${canMeasure && !busy ? `<p class="hint measure-hint">先輕踩喚醒體脂計螢幕，再按「${esc(measureButtonLabel(person))}」。${person && !isOwner(person) ? `替 ${esc(person.姓名)} 量測會暫時寫入其資料，量完自動改回本人。` : ''}</p>` : ''}
       ${askFamilyConsent && person && !isOwner(person) ? `<div class="import"><h3>替 ${esc(person.姓名)} 量測</h3><p class="hint">體脂計會用存在機器裡的生日、性別、身高計算。網頁會把 ${esc(person.姓名)} 的這三項暫時寫入體脂計，量完自動改回你的資料，並核對確實改回。這個說明只會出現一次。</p><div class="actions"><button data-act="family-ok">我了解，開始替 ${esc(person.姓名)} 量測</button><button class="quiet" data-act="family-cancel">取消</button></div></div>` : ''}
-      ${needIdentity && !uuid ? identityBox() : ''}${progress()}<p role="status">${esc(message)}</p>
-      ${isOwner(person) ? `<button class="link" data-act="sync" ${busy ? 'disabled' : ''}>已經在體脂計上量過了？只同步結果</button>` : ''}` : `${progress()}<p role="status">${esc(message)}</p>`}
+      ${needIdentity && !uuid ? identityBox() : ''}${progress()}${message ? `<p class="app-status" role="status">${esc(message)}</p>` : ''}
+      ${isOwner(person) ? `<button class="link sync-link" data-act="sync" ${busy ? 'disabled' : ''}>已經在體脂計上量過了？只同步結果</button>` : ''}</div>` : `${progress()}${message ? `<p class="app-status" role="status">${esc(message)}</p>` : ''}`}
       <div class="report"></div>
-      ${offline ? '' : `<details class="settings"><summary>設定</summary><div class="actions">
+      ${offline ? '' : `<details class="settings"><summary>設定與試算表</summary><div class="actions">
         <a class="button secondary" href="${spreadsheetUrl(store!.spreadsheetId)}" target="_blank" rel="noopener">開啟試算表</a>
         <button class="secondary" data-act="refresh">重新整理</button>
         <button class="secondary" data-act="switch-sheet">改用其他試算表</button>
         <button class="quiet" data-act="signout">登出</button></div></details>`}`;
-    section.querySelector<HTMLSelectElement>('[data-field=person]')?.addEventListener('change', e => {
-      if (busy) return;
-      (e.target as HTMLSelectElement).blur();
-      selectedId = (e.target as HTMLSelectElement).value;
+    const switchPerson = (nextId: string | null) => {
+      if (busy || !nextId || nextId === selectedId) return;
+      selectedId = nextId;
       saveSelectedPerson(selectedId);
       fresh = null; message = ''; exportMessage = ''; askFamilyConsent = false;
       render();
+    };
+    section.querySelector<HTMLSelectElement>('[data-field=person]')?.addEventListener('change', e => {
+      if (busy) return;
+      (e.target as HTMLSelectElement).blur();
+      switchPerson((e.target as HTMLSelectElement).value);
     });
-    const toggle = (form: string) => () => { const f = section.querySelector<HTMLFormElement>(`[data-form=${form}]`)!; f.hidden = !f.hidden; };
+    section.querySelectorAll<HTMLButtonElement>('[data-person-id]').forEach(btn => {
+      btn.addEventListener('click', () => switchPerson(btn.dataset.personId ?? null));
+    });
+    const toggle = (form: 'edit' | 'member') => () => {
+      const target = section.querySelector<HTMLFormElement>(`[data-form=${form}]`);
+      if (!target) return;
+      const nextHidden = !target.hidden;
+      const other = section.querySelector<HTMLFormElement>(`[data-form=${form === 'edit' ? 'member' : 'edit'}]`);
+      if (other && !nextHidden) other.hidden = true;
+      target.hidden = nextHidden;
+    };
     on('reauth', () => void reSignIn());
     on('retry-save', () => void act(flushPendingRecords));
     on('add', toggle('member'));
@@ -362,19 +386,23 @@ export function mountApp(root: HTMLElement, probe: BleProbe, run: Run, notify?: 
     on('refresh', () => void act(async () => { store = await load(store!.spreadsheetId); await keepIdentity(); return await flushPendingRecords(); }));
     on('switch-sheet', () => void act(useExistingSheet));
     on('signout', () => { signOut(); store = null; fresh = null; restoreWarning = ''; exportMessage = ''; message = '已登出。'; render(); });
-    // Result area: a fresh reading from this visit, otherwise the newest saved row; then the trend.
+    // Result area: a fresh reading from this visit, otherwise Hero 2×2 KPIs + export + 3-tab view.
     const report = section.querySelector<HTMLElement>('.report')!;
-    if (fresh) report.append(fresh);
-    else if (person) {
+    if (fresh) {
+      report.append(fresh);
+      if (person) report.append(renderTrend(store!.records, person, goalsOf(person)));
+      if (person && !offline) report.append(manageRecords(person));
+    } else if (person) {
       const rows = store!.records.filter(r => r['人員id'] === person.id).sort((a, b) => +new Date(String(a['量測時間'])) - +new Date(String(b['量測時間'])));
       const saved = rows.length ? fromRecord(rows[rows.length - 1]) : null;
       if (saved) {
         const birth = new Date(`${person.出生日期}T00:00:00Z`), height = Number(person.身高cm);
         const profile = isNaN(+birth) || !height ? null : { sex: person.性別, age: ageAt(birth, saved.measuredAt), heightCm: height };
         const previous = previousOf(person, saved.measuredAt), goals = goalsOf(person);
-        report.append(renderBodyComposition(saved.detail, `最新一次・${taipeiTime(saved.measuredAt)}`, profile, '試算表人員資料', { previous, goals }));
+        report.append(renderHeroKpis(saved.detail, `最新一次・${taipeiTime(saved.measuredAt)}`, profile, '試算表人員資料', { previous, goals }));
+
         const exportWrap = document.createElement('div'); exportWrap.className = 'export-area';
-        const exportBtn = document.createElement('button'); exportBtn.className = 'secondary'; exportBtn.textContent = '輸出報告圖片'; exportBtn.disabled = busy;
+        const exportBtn = document.createElement('button'); exportBtn.type = 'button'; exportBtn.className = 'secondary export-btn'; exportBtn.textContent = '輸出報告圖片'; exportBtn.disabled = busy;
         exportBtn.onclick = () => void act(async () => {
           const history = rows.map(r => fromRecord(r)).filter((x): x is NonNullable<typeof x> => !!x).map(x => ({ at: x.measuredAt, weight: x.detail.weightKg, fat: x.detail.bodyFatPct, muscle: x.detail.muscleMassKg }));
           const out = await exportReport({ name: person.姓名, profile, measuredAt: saved.measuredAt, detail: saved.detail, history, previous, goals });
@@ -388,11 +416,58 @@ export function mountApp(root: HTMLElement, probe: BleProbe, run: Run, notify?: 
           const statusEl = document.createElement('p'); statusEl.className = 'save-status export-status'; statusEl.setAttribute('role', 'status'); statusEl.textContent = exportMessage;
           exportWrap.append(statusEl);
         }
-        report.prepend(exportWrap);
+        report.append(exportWrap);
+
+        const tabs: { key: ResultTab; label: string }[] = [
+          { key: 'detail', label: '詳細指標' },
+          { key: 'figure', label: '部位人形' },
+          { key: 'trend', label: '歷史趨勢' },
+        ];
+        const tabBar = document.createElement('div');
+        tabBar.className = 'segmented-tabs';
+        tabBar.setAttribute('role', 'tablist');
+        tabBar.setAttribute('aria-label', '量測結果分頁');
+        const panel = document.createElement('div');
+        panel.className = 'tab-panel';
+        panel.setAttribute('role', 'tabpanel');
+
+        const renderTab = () => {
+          tabBar.querySelectorAll<HTMLButtonElement>('[data-tab]').forEach(b => {
+            b.setAttribute('aria-selected', String(b.dataset.tab === activeTab));
+          });
+          panel.replaceChildren();
+          if (activeTab === 'detail') {
+            panel.append(renderWholeBodySection(saved.detail, profile, { previous, goals }));
+          } else if (activeTab === 'figure') {
+            panel.append(renderSegmentSection(saved.detail));
+          } else {
+            panel.append(renderTrend(store!.records, person, goals));
+            if (!offline) panel.append(manageRecords(person));
+          }
+        };
+
+        for (const t of tabs) {
+          const btn = document.createElement('button');
+          btn.type = 'button';
+          btn.className = 'segmented-tab';
+          btn.dataset.tab = t.key;
+          btn.setAttribute('role', 'tab');
+          btn.setAttribute('aria-selected', String(activeTab === t.key));
+          btn.textContent = t.label;
+          btn.onclick = () => {
+            if (activeTab === t.key) return;
+            activeTab = t.key;
+            renderTab();
+          };
+          tabBar.append(btn);
+        }
+        renderTab();
+        report.append(tabBar, panel);
+      } else {
+        report.append(renderTrend(store!.records, person, goalsOf(person)));
+        if (!offline) report.append(manageRecords(person));
       }
     }
-    if (person) report.append(renderTrend(store!.records, person, goalsOf(person)));
-    if (person && !offline) report.append(manageRecords(person));
     on('copy-link', () => void navigator.clipboard.writeText(location.origin + location.pathname).then(() => { message = '網址已複製，請到 Bluefy 貼上開啟。'; render(); }, () => { message = `請手動複製網址：${location.origin + location.pathname}`; render(); }));
   }
 

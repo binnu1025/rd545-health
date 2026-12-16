@@ -1,5 +1,5 @@
 import type { BodyComposition } from '../bluetooth/bodyComposition';
-import { fatMassRange, appendicularMuscleIndex, appendicularMuscleRange, bmiRange, bodyFatRange, bodyWaterRange, muscleQualityRange, visceralFatRange, weightRange, type Sex } from '../health/standards';
+import { fatMassRange, appendicularMuscleIndex, appendicularMuscleRange, bmiRange, bodyFatRange, bodyWaterRange, judge, muscleQualityRange, visceralFatRange, weightRange, type Range, type Sex } from '../health/standards';
 import { renderBars, type BarItem } from './bodyBars';
 import { figureLegend, figureSvg, segmentNames, type SegmentKey } from './figure';
 
@@ -48,18 +48,107 @@ export function wholeBodyBars(d: BodyComposition, profile: ReportProfile | null,
   return items;
 }
 
+export function kpiDeltaText(current: number | null, previous: number | null | undefined, digits: number, unit: string): string {
+  if (current === null || previous == null) return '';
+  const d = current - previous, step = 10 ** -digits;
+  if (Math.abs(d) < step / 2) return '與上次相同';
+  return `比上次 ${d > 0 ? '▲' : '▼'}${Math.abs(d).toFixed(digits)} ${unit}`;
+}
+
+interface KpiCardSpec {
+  label: string;
+  unit: string;
+  value: number | null;
+  digits: number;
+  range: Range | null;
+  previous: number | null;
+}
+
+export function renderHeroKpis(
+  detail: BodyComposition,
+  measuredAtText: string,
+  profile: ReportProfile | null = null,
+  profileSource = '體脂計個人設定',
+  extra: { previous?: BodyComposition | null; goals?: Goals } = {},
+): HTMLElement {
+  const root = document.createElement('section');
+  root.className = 'hero-summary';
+  const height = profile?.heightCm ?? detail.heightCm;
+  const prev = extra.previous ?? null;
+  const who = profile
+    ? `${profile.sex === 'male' ? '男' : '女'}・${profile.age} 歲・${fmt(profile.heightCm)} cm（${profileSource}）`
+    : '未取得性別、年齡，僅能判定 BMI、體重與內臟脂肪';
+
+  const cards: KpiCardSpec[] = [
+    { label: '體重', unit: 'kg', value: detail.weightKg, digits: 1, range: height ? weightRange(height) : null, previous: prev?.weightKg ?? null },
+    { label: '體脂率', unit: '%', value: detail.bodyFatPct, digits: 1, range: profile ? bodyFatRange(profile.sex) : null, previous: prev?.bodyFatPct ?? null },
+    { label: '肌肉量', unit: 'kg', value: detail.muscleMassKg, digits: 1, range: null, previous: prev?.muscleMassKg ?? null },
+    { label: '內臟脂肪', unit: '等級', value: detail.visceralFat, digits: 1, range: visceralFatRange(), previous: prev?.visceralFat ?? null },
+  ];
+
+  const cardHtml = cards.map(c => {
+    let badge = '';
+    let stateClass = '';
+    if (c.value !== null && c.range) {
+      const j = judge(c.value, c.range);
+      const label = c.range.labels[j === 'low' ? 0 : j === 'normal' ? 1 : 2] || (j === 'low' ? '偏低' : '偏高');
+      stateClass = ` kpi-${j}`;
+      badge = `<span class="kpi-badge ${j}">${label}</span>`;
+    }
+    const delta = kpiDeltaText(c.value, c.previous, c.digits, c.unit);
+    return `<article class="kpi-card${stateClass}">
+      <div class="kpi-top"><span class="kpi-label">${c.label}</span>${badge}</div>
+      <div class="kpi-value"><strong>${fmt(c.value, c.digits)}</strong><span class="kpi-unit">${c.unit}</span></div>
+      ${delta ? `<div class="kpi-delta">${delta}</div>` : '<div class="kpi-delta kpi-delta-empty" aria-hidden="true"></div>'}
+    </article>`;
+  }).join('');
+
+  root.innerHTML = `<div class="hero-head">
+      <div class="hero-title"><h3>身體組成</h3><span class="hero-time">${measuredAtText}（台北時間）</span></div>
+      <p class="hint who">${who}</p>
+    </div>
+    <div class="kpi-grid">${cardHtml}</div>`;
+  return root;
+}
+
+export function renderWholeBodySection(
+  detail: BodyComposition,
+  profile: ReportProfile | null = null,
+  extra: { previous?: BodyComposition | null; goals?: Goals } = {},
+): HTMLElement {
+  const root = document.createElement('section');
+  root.className = 'body-section body-bars-section';
+  root.append(renderBars(wholeBodyBars(detail, profile, extra.previous ?? null, extra.goals)));
+  return root;
+}
+
+export function renderSegmentSection(detail: BodyComposition): HTMLElement {
+  const root = document.createElement('section');
+  root.className = 'body-section body-segments-section';
+  const keys = Object.keys(segmentNames) as SegmentKey[];
+  const segmentRows = keys.map(k => {
+    const s = detail.segments[k];
+    return `<tr><th>${segmentNames[k]}</th><td>${fmt(s.muscleKg, 2)} kg</td><td>${fmt(s.fatPct)} %</td><td class="${scoreClass(s.muscleScore)}">${signed(s.muscleScore)}</td><td>${fmt(s.muscleQuality, 0)}</td></tr>`;
+  }).join('');
+  root.innerHTML = `<div class="figures"><figure><figcaption>部位肌肉量</figcaption>${figureSvg(detail.segments, { mode: 'muscle' })}<p class="legend">${figureLegend('muscle')}</p></figure>
+      <figure><figcaption>部位體脂率・脂肪重</figcaption>${figureSvg(detail.segments, { mode: 'fat', whole: { fatPct: detail.bodyFatPct, fatKg: detail.weightKg !== null && detail.bodyFatPct !== null ? detail.weightKg * detail.bodyFatPct / 100 : null } })}<p class="legend">${figureLegend('fat')}</p></figure></div>
+    <table class="segments"><thead><tr><th>部位</th><th>肌肉量</th><th>體脂率</th><th>肌肉評分</th><th>肌肉品質</th></tr></thead><tbody>${segmentRows}</tbody></table>`;
+  return root;
+}
+
 export function renderBodyComposition(detail: BodyComposition, measuredAtText: string, profile: ReportProfile | null = null, profileSource = '體脂計個人設定', extra: { previous?: BodyComposition | null; goals?: Goals } = {}): HTMLElement {
   const root = document.createElement('section');
   root.className = 'body-report';
-  const keys = Object.keys(segmentNames) as SegmentKey[];
-  const segmentRows = keys.map(k => { const s = detail.segments[k]; return `<tr><th>${segmentNames[k]}</th><td>${fmt(s.muscleKg, 2)} kg</td><td>${fmt(s.fatPct)} %</td><td class="${scoreClass(s.muscleScore)}">${signed(s.muscleScore)}</td><td>${fmt(s.muscleQuality, 0)}</td></tr>`; }).join('');
-  const who = profile ? `${profile.sex === 'male' ? '男' : '女'}・${profile.age} 歲・${fmt(profile.heightCm)} cm（${profileSource}）` : '未取得性別、年齡，僅能判定 BMI、體重與內臟脂肪';
-  root.innerHTML = `<h3>身體組成　<small>${measuredAtText}（台北時間）</small></h3><p class="hint who">${who}</p>
-    <h4>肌肉脂肪分析</h4><div class="bars-host"></div>
-    <h4>部位分析</h4>
-    <div class="figures"><figure><figcaption>部位肌肉量</figcaption>${figureSvg(detail.segments, { mode: 'muscle' })}<p class="legend">${figureLegend('muscle')}</p></figure>
-      <figure><figcaption>部位體脂率・脂肪重</figcaption>${figureSvg(detail.segments, { mode: 'fat', whole: { fatPct: detail.bodyFatPct, fatKg: detail.weightKg !== null && detail.bodyFatPct !== null ? detail.weightKg * detail.bodyFatPct / 100 : null } })}<p class="legend">${figureLegend('fat')}</p></figure></div>
-    <table class="segments"><thead><tr><th>部位</th><th>肌肉量</th><th>體脂率</th><th>肌肉評分</th><th>肌肉品質</th></tr></thead><tbody>${segmentRows}</tbody></table>`;
-  root.querySelector('.bars-host')!.replaceWith(renderBars(wholeBodyBars(detail, profile, extra.previous ?? null, extra.goals)));
+  const barsHeading = document.createElement('h4');
+  barsHeading.textContent = '肌肉脂肪分析';
+  const segHeading = document.createElement('h4');
+  segHeading.textContent = '部位分析';
+  root.append(
+    renderHeroKpis(detail, measuredAtText, profile, profileSource, extra),
+    barsHeading,
+    renderWholeBodySection(detail, profile, extra),
+    segHeading,
+    renderSegmentSection(detail),
+  );
   return root;
 }
