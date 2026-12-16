@@ -18,7 +18,16 @@ const metrics: Metric[] = [
     { key: `${part}體脂%`, label: `${part}體脂`, unit: '%', digits: 1 },
   ]),
 ];
+export const PRIMARY_METRIC_COUNT = 5;
 let chosen = metrics[0].key;
+let showAllMetrics = false;
+
+export function clampTipLeft(xRatio: number, containerWidth: number, tipWidth: number, pad = 8): number {
+  const half = tipWidth / 2;
+  const min = half + pad;
+  const max = Math.max(min, containerWidth - half - pad);
+  return Math.min(max, Math.max(min, xRatio * containerWidth));
+}
 
 const W = 720, H = 260, M = { top: 16, right: 64, bottom: 30, left: 48 };
 const svgNs = 'http://www.w3.org/2000/svg';
@@ -50,15 +59,35 @@ export function renderTrend(all: SheetRecord[], person: Person, goals: { weightK
   root.append(title);
   if (!rows.length) { const p = document.createElement('p'); p.className = 'hint'; p.textContent = '試算表裡還沒有這個人的紀錄。讀取一次結果後就會出現。'; root.append(p); return root; }
 
-  // Filters in one row above the chart.
+  // Filters above the chart: show the 5 most common metrics by default with a toggle for all 20.
   const chips = document.createElement('div'); chips.className = 'chips'; chips.setAttribute('role', 'tablist');
   const body = document.createElement('div');
-  for (const m of metrics) {
-    const b = document.createElement('button'); b.type = 'button'; b.className = 'chip'; b.textContent = m.label; b.setAttribute('role', 'tab');
-    b.setAttribute('aria-selected', String(m.key === chosen));
-    b.onclick = () => { chosen = m.key; chips.querySelectorAll('.chip').forEach(c => c.setAttribute('aria-selected', String(c === b))); draw(); };
-    chips.append(b);
+  function renderChips() {
+    const expanded = showAllMetrics || metrics.findIndex(m => m.key === chosen) >= PRIMARY_METRIC_COUNT;
+    const visible = expanded ? metrics : metrics.slice(0, PRIMARY_METRIC_COUNT);
+    chips.replaceChildren();
+    for (const m of visible) {
+      const b = document.createElement('button'); b.type = 'button'; b.className = 'chip'; b.textContent = m.label; b.setAttribute('role', 'tab');
+      b.setAttribute('aria-selected', String(m.key === chosen));
+      b.onclick = () => { chosen = m.key; chips.querySelectorAll('.chip[role=tab]').forEach(c => c.setAttribute('aria-selected', String(c === b))); draw(); };
+      chips.append(b);
+    }
+    const toggle = document.createElement('button');
+    toggle.type = 'button';
+    toggle.className = 'chip chip-toggle';
+    toggle.setAttribute('aria-expanded', String(expanded));
+    toggle.textContent = expanded ? '收合指標' : `更多指標（+${metrics.length - PRIMARY_METRIC_COUNT}）`;
+    toggle.onclick = () => {
+      showAllMetrics = !expanded;
+      if (!showAllMetrics && metrics.findIndex(m => m.key === chosen) >= PRIMARY_METRIC_COUNT) {
+        chosen = metrics[0].key;
+        draw();
+      }
+      renderChips();
+    };
+    chips.append(toggle);
   }
+  renderChips();
   root.append(chips, body);
 
   function draw() {
@@ -127,7 +156,9 @@ export function renderTrend(all: SheetRecord[], person: Person, goals: { weightK
       const parts: Node[] = [strong, when];
       if (i > 0) { const d = document.createElement('span'); d.textContent = `比前次 ${signed(p.v - points[i - 1].v, metric.digits)}`; parts.push(d); }
       tip.replaceChildren(...parts); tip.hidden = false;
-      tip.style.left = `${x / W * 100}%`; tip.style.top = `${y / H * 100}%`; current = i;
+      const cw = wrap.clientWidth, tw = tip.offsetWidth;
+      tip.style.left = cw > 0 && tw > 0 ? `${clampTipLeft(x / W, cw, tw)}px` : `${Math.min(82, Math.max(18, x / W * 100))}%`;
+      tip.style.top = `${y / H * 100}%`; current = i;
     };
     const hide = () => { cross.setAttribute('visibility', 'hidden'); focus.setAttribute('visibility', 'hidden'); tip.hidden = true; };
     let current = points.length - 1;

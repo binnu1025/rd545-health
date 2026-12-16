@@ -4,7 +4,7 @@ import { identifyScale, type ScaleStage } from '../bluetooth/identityProbe';
 import { ageAt, type ScaleProfile } from '../bluetooth/userProfile';
 import { isSignedIn, NeedsSignIn, pickSpreadsheet, prepareGoogle, rememberedEmail, signedInEmail, signIn, signOut } from '../google/googleAuth';
 import { adopt, deletePerson, deleteRecord, findOrCreate, load, moveRecord, savePerson, saveRecords, saveSetting, spreadsheetUrl, untag, type Store } from '../google/sheetStore';
-import { fromRecord, loadSelectedPerson, saveSelectedPerson, toRecord, type Person } from '../storage/sheetClient';
+import { fromRecord, loadSelectedPerson, saveSelectedPerson, toRecord, type Person, type SheetRecord } from '../storage/sheetClient';
 import { renderBodyComposition, type ReportProfile } from './bodyFigure';
 import { renderTrend } from './trendChart';
 import { exportReport } from '../report/report';
@@ -21,7 +21,59 @@ const isIos = /iPhone|iPad|iPod/.test(navigator.userAgent) || (navigator.platfor
 const familyConsentKey = 'rd545.familyConsent';
 const scaleNamePrefix = 'TNT_BW', identityKey = '體脂計身分', deviceIdentityKey = 'rd545.identity';
 const sheetIdKey = (email: string) => `rd545.sheetId.${email}`;
-const local = { get: (k: string) => { try { return localStorage.getItem(k); } catch { return null; } }, set: (k: string, v: string) => { try { localStorage.setItem(k, v); } catch { /* visit-only */ } } };
+export const pendingRecordsKey = (email: string) => `rd545.pendingRecords.${email}`;
+export const nextPersonHint = '要量下一位請先切換上方量測者，待體脂計畫面熄滅後再輕踩喚醒。';
+const defaultStorage = () => (typeof localStorage !== 'undefined' ? localStorage : null);
+const local = {
+  get: (k: string) => { try { return localStorage.getItem(k); } catch { return null; } },
+  set: (k: string, v: string) => { try { localStorage.setItem(k, v); } catch { /* visit-only */ } },
+  remove: (k: string) => { try { localStorage.removeItem(k); } catch { /* visit-only */ } },
+};
+export function loadPendingRecords(email: string, storage: Pick<Storage, 'getItem'> | null = defaultStorage()): SheetRecord[] {
+  if (!email || !storage) return [];
+  try {
+    const raw = storage.getItem(pendingRecordsKey(email));
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed.filter((r): r is SheetRecord => !!r && typeof r === 'object') : [];
+  } catch { return []; }
+}
+export function addPendingRecords(email: string, records: SheetRecord[], storage: Pick<Storage, 'getItem' | 'setItem'> | null = defaultStorage()): SheetRecord[] {
+  if (!email || !storage) return [];
+  const existing = loadPendingRecords(email, storage);
+  const seen = new Set(existing.map(r => String(r['紀錄鍵'] ?? '')));
+  const merged = [...existing, ...records.filter(r => { const k = String(r['紀錄鍵'] ?? ''); if (!k || seen.has(k)) return false; seen.add(k); return true; })];
+  try { storage.setItem(pendingRecordsKey(email), JSON.stringify(merged)); } catch { /* storage blocked */ }
+  return merged;
+}
+export function removePendingRecords(email: string, keys: Set<string>, storage: Pick<Storage, 'getItem' | 'setItem' | 'removeItem'> | null = defaultStorage()): SheetRecord[] {
+  if (!email || !storage) return [];
+  const kept = loadPendingRecords(email, storage).filter(r => !keys.has(String(r['紀錄鍵'] ?? '')));
+  try {
+    if (kept.length) storage.setItem(pendingRecordsKey(email), JSON.stringify(kept));
+    else storage.removeItem(pendingRecordsKey(email));
+  } catch { /* storage blocked */ }
+  return kept;
+}
+export function isFamilyHeightMismatch(family: { 身高cm: string } | null | undefined, measuredHeightCm: number | null): boolean {
+  return !!(family && measuredHeightCm !== null && Math.abs(measuredHeightCm - Number(family.身高cm)) > 0.05);
+}
+export function extractRestoreWarning(text: string): string | null {
+  const line = text.split('\n').find(l => l.includes('體脂計裡的個人資料還沒改回你的') || l.includes('還沒改回'));
+  return line?.trim() || null;
+}
+export const measureButtonLabel = (person: { 姓名: string } | null | undefined) => person ? `開始量測（${person.姓名}）` : '開始量測';
+
+interface WakeLockHandle { release(): Promise<void> }
+function requestWakeLock(): Promise<WakeLockHandle | null> {
+  try {
+    const wl = (navigator as Navigator & { wakeLock?: { request(type: 'screen'): Promise<WakeLockHandle> } }).wakeLock;
+    return wl ? wl.request('screen').catch(() => null) : Promise.resolve(null);
+  } catch { return Promise.resolve(null); }
+}
+async function releaseWakeLock(lockPromise: Promise<WakeLockHandle | null>) {
+  try { const lock = await lockPromise; await lock?.release(); } catch { /* ignore */ }
+}
 const isOwner = (p: Person | null | undefined) => p?.體脂計本人 === 'true';
 const missing = (p: Partial<Person>) => [!p.姓名?.trim() && '姓名', p.性別 !== 'male' && p.性別 !== 'female' && '性別', !/^\d{4}-\d{2}-\d{2}$/.test(p.出生日期 ?? '') && '生日', !(Number(p.身高cm) > 0) && '身高'].filter((x): x is string => !!x);
 const complete = (p: Partial<Person>) => missing(p).length === 0;
@@ -34,19 +86,35 @@ const stages: { key: ScaleStage | 'connect' | 'save'; label: string }[] = [
 ];
 
 type Run = (op: () => Promise<void>, success: string) => Promise<void>;
-export function mountApp(root: HTMLElement, probe: BleProbe, run: Run) {
+type Notify = (text: string, error?: boolean) => void;
+export function mountApp(root: HTMLElement, probe: BleProbe, run: Run, notify?: Notify) {
   const section = document.createElement('section');
   section.className = 'card app';
   root.prepend(section);
   let store: Store | null = null, offline = false, offlineSavedAt = '', needIdentity = false, askFamilyConsent = false, uuid = '', selectedId = loadSelectedPerson(), message = '', busy = false;
   let scaleProfile: ScaleProfile | null = null, stage: string | null = null, fresh: HTMLElement | null = null;
+  let restoreWarning = '', exportMessage = '';
   const people = () => store?.people ?? [];
   const selected = () => people().find(p => p.id === selectedId) ?? null;
   const owner = () => people().find(isOwner) ?? null;
+  const accountEmail = () => signedInEmail() || rememberedEmail();
   void prepareGoogle().catch(() => { if (!isSignedIn() && useOfflineCopy()) render(); });
 
-  const fail = (e: unknown) => { if (e instanceof NeedsSignIn) store = null; message = e instanceof Error ? e.message : String(e); };
+  const fail = (e: unknown) => { message = e instanceof Error ? e.message : String(e); };
   async function act(op: () => Promise<string | void>) { busy = true; render(); try { message = (await op()) || ''; } catch (e) { fail(e); } busy = false; render(); }
+
+  async function flushPendingRecords(): Promise<string> {
+    if (!store || offline || !isSignedIn()) return '';
+    const email = accountEmail();
+    const pending = loadPendingRecords(email);
+    if (!pending.length) return '';
+    const n = await saveRecords(store, pending);
+    removePendingRecords(email, new Set(pending.map(r => String(r['紀錄鍵'] ?? ''))));
+    if (fresh && !fresh.querySelector('.warn')) fresh = null;
+    return n
+      ? `已補存 ${n} 筆先前的量測紀錄到試算表。${nextPersonHint}`
+      : '先前的待存紀錄已在試算表中，已清除暫存。';
+  }
 
   async function connectGoogle() {
     message = '正在登入 Google…'; busy = true; render();
@@ -56,7 +124,23 @@ export function mountApp(root: HTMLElement, probe: BleProbe, run: Run) {
       // A new account simply gets its own spreadsheet; switching to an existing one lives in 設定.
       const id = local.get(sheetIdKey(email));
       await (id ? openSheet(id) : Promise.reject()).catch(async () => openSheet(await findOrCreate()));
-      message = '';
+      message = await flushPendingRecords();
+    } catch (e) { fail(e); }
+    busy = false; render();
+  }
+
+  async function reSignIn() {
+    message = '正在重新登入 Google…'; busy = true; render();
+    try {
+      const prevEmail = accountEmail();
+      const email = await signIn();
+      if (!store || (prevEmail && prevEmail !== email)) {
+        message = '正在開啟你的試算表…'; render();
+        const id = local.get(sheetIdKey(email));
+        await (id ? openSheet(id) : Promise.reject()).catch(async () => openSheet(await findOrCreate()));
+      }
+      const flushed = await flushPendingRecords();
+      message = flushed || '已重新登入 Google，可以開始量測。';
     } catch (e) { fail(e); }
     busy = false; render();
   }
@@ -91,8 +175,16 @@ export function mountApp(root: HTMLElement, probe: BleProbe, run: Run) {
 
   /** Connects and verifies the scale; `mode` decides whether to only read its profile, read stored results, or measure. */
   function useScale(mode: 'profile' | 'stored' | true, done: string) {
+    if (mode !== 'profile' && !isSignedIn()) {
+      message = 'Google 登入已過期，請先按上方「重新登入 Google」再開始量測。';
+      render();
+      return Promise.resolve();
+    }
     return run(async () => {
-      busy = true; message = ''; stage = 'connect'; render();
+      busy = true; message = ''; restoreWarning = ''; exportMessage = ''; stage = 'connect'; render();
+      const wakeLockPromise = requestWakeLock();
+      let pendingSave: Promise<void> | null = null;
+      let savedMessage = '';
       try {
         // Chrome only opens the Bluetooth chooser within a few seconds of the tap, so connect before anything that waits.
         if (probe.status !== 'Connected') await probe.connect([observedServiceUuid], scaleNamePrefix);
@@ -111,29 +203,59 @@ export function mountApp(root: HTMLElement, probe: BleProbe, run: Run) {
             person && store ? { previous: previousOf(person, result.measuredAt), goals: goalsOf(person) } : {}));
           fresh = view;
           // The result carries the height the scale used: it must be the family member's, or the numbers are not theirs.
-          if (family && result.detail.heightCm !== null && Math.abs(result.detail.heightCm - Number(family.身高cm)) > 0.05) {
+          if (isFamilyHeightMismatch(family, result.detail.heightCm) && family) {
             const warn = document.createElement('p'); warn.className = 'warn';
-            warn.textContent = `體脂計這次用的身高是 ${result.detail.heightCm} cm，與 ${family.姓名} 的 ${family.身高cm} cm 不同，數值可能不是用他的資料計算。請截圖回報。`;
+            warn.textContent = `體脂計這次用的身高是 ${result.detail.heightCm} cm，與 ${family.姓名} 的 ${family.身高cm} cm 不同，數值可能不是用他的資料計算，因此未自動存檔。請確認後重新量測。`;
             view.prepend(warn);
+            status.className = 'warn';
+            status.textContent = '身高不符，未寫入試算表。';
+            return;
           }
-          if (store && person && (isOwner(person) || family)) void saveRecords(store, [toRecord(person, result.measuredAt, result.detail)])
-            .then(n => {
-              status.textContent = n ? `已存到你的試算表（${person.姓名}）。` : '這筆結果先前已存過，未重複寫入。';
-              // Once saved, show it like any saved result, which carries the export button. A height warning stays on screen instead.
-              if (fresh === view && !view.querySelector('.warn')) { fresh = null; message = status.textContent; }
-              backgroundRender(); }, e => { status.textContent = `存檔失敗：${e instanceof Error ? e.message : e}`; backgroundRender(); });
+          if (store && person && (isOwner(person) || family)) {
+            const record = toRecord(person, result.measuredAt, result.detail);
+            pendingSave = (async () => {
+              try {
+                const n = await saveRecords(store!, [record]);
+                const nextHint = mode === true ? ` ${nextPersonHint}` : '';
+                status.textContent = n ? `已存到你的試算表（${person.姓名}）。${nextHint}` : `這筆結果先前已存過，未重複寫入。${nextHint}`;
+                savedMessage = status.textContent;
+                // Once saved, show it like any saved result, which carries the export button. A warning stays on screen instead.
+                if (fresh === view && !view.querySelector('.warn')) fresh = null;
+              } catch (e) {
+                const email = accountEmail();
+                if (email) addPendingRecords(email, [record]);
+                status.className = 'warn';
+                status.textContent = e instanceof NeedsSignIn
+                  ? 'Google 登入已過期，量測結果已暫存在這台裝置，不會遺失。請按上方「重新登入並存檔」。'
+                  : `存檔失敗（${e instanceof Error ? e.message : e}），量測結果已暫存在這台裝置，不會遺失。請按上方「重試存檔」。`;
+              }
+            })();
+          }
         }, { stage: s => { stage = s; render(); }, profile: p => { scaleProfile = p; },
           measureFor: family ? { name: family.姓名, birthDate: family.出生日期, sex: family.性別, heightCm: Number(family.身高cm) } : undefined });
-        if (mode === 'profile') message = text; else message = fresh ? '' : text;
         if (mode !== 'profile') probe.disconnect();
+        if (pendingSave) await pendingSave;
+        const restoreWarn = extractRestoreWarning(text);
+        if (restoreWarn) {
+          restoreWarning = restoreWarn;
+          if (fresh) {
+            const warn = document.createElement('p'); warn.className = 'warn'; warn.textContent = restoreWarn;
+            fresh.prepend(warn);
+          }
+        }
+        if (mode === 'profile') message = text;
+        else if (savedMessage) message = savedMessage;
+        else message = fresh ? '' : text;
       } catch (e) { fail(e); throw e; }
-      finally { busy = false; stage = null; render(); }
+      finally { void releaseWakeLock(wakeLockPromise); busy = false; stage = null; render(); }
     }, done);
   }
 
   function signInView() {
     const hint = rememberedEmail();
+    const pendingCount = hint ? loadPendingRecords(hint).length : 0;
     section.innerHTML = `<h2>歡迎</h2><p class="hint">用 Google 帳號登入。人員和量測紀錄會存在你自己雲端硬碟裡的試算表，任何手機或電腦登入同一個帳號都看得到。</p>
+      ${pendingCount ? `<p class="warn">這台裝置上尚有 ${pendingCount} 筆未存檔的量測紀錄，登入後會自動存到試算表。</p>` : ''}
       <button class="big" data-act="signin" ${busy ? 'disabled' : ''}>${hint ? `繼續以 ${esc(hint)} 使用` : '用 Google 登入'}</button>
       ${hint ? '<button class="quiet" data-act="other">改用其他 Google 帳號</button>' : ''}<p role="status">${esc(message)}</p>`;
     on('signin', () => void connectGoogle());
@@ -163,10 +285,17 @@ export function mountApp(root: HTMLElement, probe: BleProbe, run: Run) {
   function homeView() {
     const person = selected(), groups = [...new Set(people().map(x => x.群組))], p = scaleProfile;
     const canMeasure = !!person && (isOwner(person) || complete(person));
+    const signedIn = isSignedIn();
+    const pendingCount = offline ? 0 : loadPendingRecords(accountEmail()).length;
+    const authOrPendingBanner = offline ? '' : !signedIn
+      ? `<div class="warn auth-banner"><p>${pendingCount ? `Google 登入已過期，尚有 ${pendingCount} 筆量測結果暫存在這台裝置尚未存檔。` : 'Google 登入已過期，重新登入後才能量測與存檔。'}</p><button type="button" data-act="reauth" ${busy ? 'disabled' : ''}>${pendingCount ? '重新登入並存檔' : '重新登入 Google'}</button></div>`
+      : pendingCount
+        ? `<div class="warn auth-banner"><p>尚有 ${pendingCount} 筆量測結果暫存在這台裝置尚未存到試算表。</p><button type="button" data-act="retry-save" ${busy ? 'disabled' : ''}>重試存檔</button></div>`
+        : '';
     const picker = people().length
-      ? `<label>量測者<select data-field="person">${groups.map(g => `<optgroup label="${esc(g)}">${people().filter(x => x.群組 === g).map(x =>
+      ? `<label>量測者<select data-field="person" ${busy ? 'disabled' : ''}>${groups.map(g => `<optgroup label="${esc(g)}">${people().filter(x => x.群組 === g).map(x =>
           `<option value="${esc(x.id)}" ${x.id === person?.id ? 'selected' : ''}>${esc(x.姓名)}${isOwner(x) ? '（本人）' : ''}</option>`).join('')}</optgroup>`).join('')}</select></label>
-        ${offline ? '' : `<div class="person-actions">${person ? '<button type="button" class="link" data-act="edit">編輯資料</button>' : ''}<button type="button" class="link" data-act="add">＋ 新增家人</button></div>`}
+        ${offline ? '' : `<div class="person-actions">${person ? `<button type="button" class="link" data-act="edit" ${busy ? 'disabled' : ''}>編輯資料</button>` : ''}<button type="button" class="link" data-act="add" ${busy ? 'disabled' : ''}>＋ 新增家人</button></div>`}
         ${person && !complete(person) ? `<p class="warn">${esc(person.姓名)} 的資料不完整（${missing(person).join('、')}），無法依性別年齡判定標準。請按「編輯資料」補上。</p>` : ''}
         ${person ? `<form class="add" data-form="edit" hidden>${personFields(person, groups)}<button type="submit">儲存</button>${person.體脂計本人 === 'true' ? '' : `<button type="button" class="quiet danger" data-act="delete-person">刪除 ${esc(person.姓名)}</button>`}</form>` : ''}
         <form class="add" data-form="member" hidden>${personFields({ 群組: groups[0] ?? '家人' }, groups)}<button type="submit">新增</button></form>`
@@ -174,13 +303,15 @@ export function mountApp(root: HTMLElement, probe: BleProbe, run: Run) {
         ${uuid && !p ? `<button class="secondary" data-act="profile" ${busy ? 'disabled' : ''}>從體脂計讀取</button>` : ''}
         <form class="add" data-form="owner">${personFields({ 群組: '家人', 性別: p?.sex, 出生日期: p ? p.birthDate.toISOString().slice(0, 10) : '', 身高cm: p ? String(p.heightCm) : '' }, [])}
           <button type="submit" ${busy ? 'disabled' : ''}>完成</button></form></div>`;
-    section.innerHTML = `<div class="heading"><h2>你的紀錄</h2><span class="badge">${offline ? '離線' : esc(signedInEmail())}</span></div>
+    section.innerHTML = `<div class="heading"><h2>你的紀錄</h2><span class="badge">${offline ? '離線' : esc(accountEmail())}</span></div>
       ${offline ? `<p class="warn">目前沒有網路，顯示 ${esc(offlineSavedAt)} 存在這台裝置上的資料，只能查看。連上網路後重新整理即可量測與存檔。</p>` : ''}
+      ${authOrPendingBanner}
+      ${restoreWarning ? `<p class="warn">${esc(restoreWarning)}</p>` : ''}
       ${picker}
       ${!offline && people().length && !hasBluetooth ? noBluetoothBox() : ''}
-      ${!offline && people().length && hasBluetooth ? `<button class="big measure" data-act="measure" ${busy || !canMeasure ? 'disabled' : ''}>開始量測</button>
+      ${!offline && people().length && hasBluetooth ? `<button class="big measure" data-act="measure" ${busy || !canMeasure ? 'disabled' : ''}>${esc(measureButtonLabel(person))}</button>
       ${person && !isOwner(person) && canMeasure ? `<p class="hint">替 ${esc(person.姓名)} 量測時，會把他的生日、性別、身高暫時寫入體脂計，量完自動改回你的資料。</p>` : ''}
-      ${canMeasure && !busy ? '<p class="hint">先輕踩一下體脂計，讓螢幕亮起來（體脂計休眠時藍牙找不到它），再按「開始量測」。</p>' : ''}
+      ${canMeasure && !busy ? `<p class="hint">先輕踩一下體脂計，讓螢幕亮起來（體脂計休眠時藍牙找不到它），再按「${esc(measureButtonLabel(person))}」。</p>` : ''}
       ${askFamilyConsent && person && !isOwner(person) ? `<div class="import"><h3>替 ${esc(person.姓名)} 量測</h3><p class="hint">體脂計會用存在機器裡的生日、性別、身高計算。網頁會把 ${esc(person.姓名)} 的這三項暫時寫入體脂計，量完自動改回你的資料，並核對確實改回。這個說明只會出現一次。</p><div class="actions"><button data-act="family-ok">我了解，開始替 ${esc(person.姓名)} 量測</button><button class="quiet" data-act="family-cancel">取消</button></div></div>` : ''}
       ${needIdentity && !uuid ? identityBox() : ''}${progress()}<p role="status">${esc(message)}</p>
       ${isOwner(person) ? `<button class="link" data-act="sync" ${busy ? 'disabled' : ''}>已經在體脂計上量過了？只同步結果</button>` : ''}` : `${progress()}<p role="status">${esc(message)}</p>`}
@@ -190,8 +321,17 @@ export function mountApp(root: HTMLElement, probe: BleProbe, run: Run) {
         <button class="secondary" data-act="refresh">重新整理</button>
         <button class="secondary" data-act="switch-sheet">改用其他試算表</button>
         <button class="quiet" data-act="signout">登出</button></div></details>`}`;
-    section.querySelector<HTMLSelectElement>('[data-field=person]')?.addEventListener('change', e => { (e.target as HTMLSelectElement).blur(); selectedId = (e.target as HTMLSelectElement).value; saveSelectedPerson(selectedId); fresh = null; message = ''; askFamilyConsent = false; render(); });
+    section.querySelector<HTMLSelectElement>('[data-field=person]')?.addEventListener('change', e => {
+      if (busy) return;
+      (e.target as HTMLSelectElement).blur();
+      selectedId = (e.target as HTMLSelectElement).value;
+      saveSelectedPerson(selectedId);
+      fresh = null; message = ''; exportMessage = ''; askFamilyConsent = false;
+      render();
+    });
     const toggle = (form: string) => () => { const f = section.querySelector<HTMLFormElement>(`[data-form=${form}]`)!; f.hidden = !f.hidden; };
+    on('reauth', () => void reSignIn());
+    on('retry-save', () => void act(flushPendingRecords));
     on('add', toggle('member'));
     on('edit', toggle('edit'));
     personForm('member', false);
@@ -205,8 +345,12 @@ export function mountApp(root: HTMLElement, probe: BleProbe, run: Run) {
         return `已刪除 ${person.姓名}${n ? `和 ${n} 筆紀錄` : ''}。`; });
     });
     bindIdentityBox();
-    // The scale is only needed when measuring; without an identity yet, ask for it right here.
-    const needsScale = (go: () => void) => () => { if (!uuid) { needIdentity = true; message = ''; render(); return; } go(); };
+    // The scale is only needed when measuring; check sign-in and identity before touching Bluetooth.
+    const needsScale = (go: () => void) => () => {
+      if (!isSignedIn()) { message = 'Google 登入已過期，請先按上方「重新登入 Google」再開始量測。'; render(); return; }
+      if (!uuid) { needIdentity = true; message = ''; render(); return; }
+      go();
+    };
     on('measure', needsScale(() => {
       if (person && !isOwner(person) && local.get(familyConsentKey) !== '1') { askFamilyConsent = true; render(); return; }
       void useScale(true, '量測完成。');
@@ -215,9 +359,9 @@ export function mountApp(root: HTMLElement, probe: BleProbe, run: Run) {
     on('family-cancel', () => { askFamilyConsent = false; render(); });
     on('sync', needsScale(() => void useScale('stored', '已同步體脂計的結果。')));
     on('profile', () => void useScale('profile', '已讀取體脂計資料。'));
-    on('refresh', () => void act(async () => { store = await load(store!.spreadsheetId); await keepIdentity(); }));
+    on('refresh', () => void act(async () => { store = await load(store!.spreadsheetId); await keepIdentity(); return await flushPendingRecords(); }));
     on('switch-sheet', () => void act(useExistingSheet));
-    on('signout', () => { signOut(); store = null; fresh = null; message = '已登出。'; render(); });
+    on('signout', () => { signOut(); store = null; fresh = null; restoreWarning = ''; exportMessage = ''; message = '已登出。'; render(); });
     // Result area: a fresh reading from this visit, otherwise the newest saved row; then the trend.
     const report = section.querySelector<HTMLElement>('.report')!;
     if (fresh) report.append(fresh);
@@ -229,13 +373,22 @@ export function mountApp(root: HTMLElement, probe: BleProbe, run: Run) {
         const profile = isNaN(+birth) || !height ? null : { sex: person.性別, age: ageAt(birth, saved.measuredAt), heightCm: height };
         const previous = previousOf(person, saved.measuredAt), goals = goalsOf(person);
         report.append(renderBodyComposition(saved.detail, `最新一次・${taipeiTime(saved.measuredAt)}`, profile, '試算表人員資料', { previous, goals }));
-        const exportBtn = document.createElement('button'); exportBtn.className = 'secondary'; exportBtn.textContent = '輸出報告圖片';
+        const exportWrap = document.createElement('div'); exportWrap.className = 'export-area';
+        const exportBtn = document.createElement('button'); exportBtn.className = 'secondary'; exportBtn.textContent = '輸出報告圖片'; exportBtn.disabled = busy;
         exportBtn.onclick = () => void act(async () => {
           const history = rows.map(r => fromRecord(r)).filter((x): x is NonNullable<typeof x> => !!x).map(x => ({ at: x.measuredAt, weight: x.detail.weightKg, fat: x.detail.bodyFatPct, muscle: x.detail.muscleMassKg }));
           const out = await exportReport({ name: person.姓名, profile, measuredAt: saved.measuredAt, detail: saved.detail, history, previous, goals });
-          return `已下載「${out.name}」（${out.width}×${out.height}，${(out.bytes / 1048576).toFixed(1)} MB）。請從「下載」資料夾開啟原檔；傳給別人時請選「原圖」或以檔案傳送，避免被壓縮。`;
+          const text = `已下載「${out.name}」（${out.width}×${out.height}，${(out.bytes / 1048576).toFixed(1)} MB）。請從「下載」資料夾開啟原檔；傳給別人時請選「原圖」或以檔案傳送，避免被壓縮。`;
+          exportMessage = text;
+          notify?.(`已下載「${out.name}」`);
+          return '';
         });
-        report.prepend(exportBtn);
+        exportWrap.append(exportBtn);
+        if (exportMessage) {
+          const statusEl = document.createElement('p'); statusEl.className = 'save-status export-status'; statusEl.setAttribute('role', 'status'); statusEl.textContent = exportMessage;
+          exportWrap.append(statusEl);
+        }
+        report.prepend(exportWrap);
       }
     }
     if (person) report.append(renderTrend(store!.records, person, goalsOf(person)));
@@ -340,28 +493,26 @@ export function mountApp(root: HTMLElement, probe: BleProbe, run: Run) {
       return true;
     } catch { return false; }
   }
-  addEventListener('offline', () => { if (!isSignedIn() && useOfflineCopy()) render(); });
-  addEventListener('online', () => { if (offline) { offline = false; store = null; message = '已恢復網路，請登入以更新資料。'; render(); } });
+  addEventListener('offline', () => { if (!isSignedIn() && !fresh && useOfflineCopy()) render(); });
+  addEventListener('online', () => {
+    if (offline) { offline = false; store = null; message = '已恢復網路，請登入以更新資料。'; render(); }
+    else if (store && isSignedIn() && !busy && loadPendingRecords(accountEmail()).length) void act(flushPendingRecords);
+  });
 
-  /** Redraw for something that happened in the background; waits until the user leaves the field they are using. */
-  function backgroundRender() {
-    const active = document.activeElement;
-    if (active instanceof HTMLElement && section.contains(active) && active.matches('select, input, textarea')) {
-      active.addEventListener('blur', () => setTimeout(render, 0), { once: true });
-      return;
-    }
-    render();
-  }
   function render() {
     if (offline && store) homeView();
-    else if (!store || !isSignedIn()) signInView();
-    else { homeView(); keepOfflineCopy(); }
+    else if (!store) signInView();
+    else { homeView(); if (isSignedIn()) keepOfflineCopy(); }
   }
   if (!navigator.onLine) useOfflineCopy();
   render();
   if (navigator.onLine && isSignedIn()) void (async () => {
     busy = true; message = '正在開啟你的試算表…'; render();
-    try { const id = local.get(sheetIdKey(signedInEmail())); await (id ? openSheet(id) : Promise.reject()).catch(async () => openSheet(await findOrCreate())); message = ''; }
+    try {
+      const id = local.get(sheetIdKey(signedInEmail()));
+      await (id ? openSheet(id) : Promise.reject()).catch(async () => openSheet(await findOrCreate()));
+      message = await flushPendingRecords();
+    }
     catch (e) { fail(e); }
     busy = false; render();
   })();

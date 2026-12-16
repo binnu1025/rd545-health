@@ -23,9 +23,19 @@ export function mountBleLab(root: HTMLElement) {
     <footer>診斷工具的封包只存在本頁記憶體；重新整理即清除，不會上傳。</footer></details></main>`;
   const el = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
   el<HTMLTextAreaElement>('uuids').value = observedServiceUuid;
-  // Toast: errors stay until the next action, other messages fade after a few seconds; empty = hidden.
+  // Toast: errors stay until clicked or the next action, other messages fade after a few seconds; empty = hidden.
   let messageTimer = 0;
-  const message = (text: string, error = false) => { clearTimeout(messageTimer); el('message').textContent = text; el('message').classList.toggle('error', error); if (!error) messageTimer = window.setTimeout(() => { el('message').textContent = ''; }, 4000); };
+  const clearMessage = () => { clearTimeout(messageTimer); const m = el('message'); m.textContent = ''; m.classList.remove('error'); m.removeAttribute('title'); };
+  el('message').addEventListener('click', clearMessage);
+  const message = (text: string, error = false) => {
+    clearTimeout(messageTimer);
+    const m = el('message');
+    m.textContent = text;
+    m.classList.toggle('error', error);
+    if (error && text) m.title = '點擊關閉';
+    else m.removeAttribute('title');
+    if (!error && text) messageTimer = window.setTimeout(clearMessage, 4000);
+  };
   function state() {
     el('connection').innerHTML = `<p class="status"><i class="${probe.status === 'Connected' ? 'online' : ''}"></i>${probe.status}</p><dl><dt>設備名稱</dt><dd>${esc(probe.device?.name || '—')}</dd><dt>設備 ID</dt><dd>${esc(probe.device?.id || '—')}</dd></dl>`;
     el<HTMLButtonElement>('connect').disabled = busy || !supported || !secure;
@@ -95,6 +105,6 @@ export function mountBleLab(root: HTMLElement) {
   el('copy').onclick = () => void run(async () => { await navigator.clipboard.writeText(probe.logger.packets.map(p => `${p.direction} ${p.payloadHex}`).join('\n')); }, 'HEX 已複製。');
   el('clear').onclick = () => { if (confirm('清除所有封包紀錄？此動作無法復原。')) { probe.logger.clear(); state(); } };
   probe.addEventListener('change', state); state();
-  mountApp(root.querySelector('main')!, probe, run);
+  mountApp(root.querySelector('main')!, probe, run, message);
   window.addEventListener('pagehide', () => probe.disconnect());
 }

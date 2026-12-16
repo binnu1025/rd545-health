@@ -1,0 +1,79 @@
+import { describe, expect, it } from 'vitest';
+import {
+  addPendingRecords,
+  extractRestoreWarning,
+  isFamilyHeightMismatch,
+  loadPendingRecords,
+  measureButtonLabel,
+  nextPersonHint,
+  pendingRecordsKey,
+  removePendingRecords,
+} from '../src/ui/app';
+import { clampTipLeft, PRIMARY_METRIC_COUNT } from '../src/ui/trendChart';
+
+function memoryStorage() {
+  const map = new Map<string, string>();
+  return {
+    getItem: (k: string) => map.get(k) ?? null,
+    setItem: (k: string, v: string) => { map.set(k, v); },
+    removeItem: (k: string) => { map.delete(k); },
+    raw: map,
+  };
+}
+
+describe('UI measurement guardrails', () => {
+  it('persists, deduplicates, and removes pending records per account email', () => {
+    const storage = memoryStorage();
+    const email = 'user@example.com';
+    const r1 = { 紀錄鍵: '2026-10-01T00:00:00.000Z|p1', 體重kg: 65.2 };
+    const r2 = { 紀錄鍵: '2026-10-02T00:00:00.000Z|p2', 體重kg: 52.1 };
+
+    expect(loadPendingRecords(email, storage)).toEqual([]);
+    addPendingRecords(email, [r1], storage);
+    addPendingRecords(email, [r1, r2], storage);
+    expect(loadPendingRecords(email, storage)).toEqual([r1, r2]);
+    expect(storage.raw.has(pendingRecordsKey(email))).toBe(true);
+
+    removePendingRecords(email, new Set([String(r1['紀錄鍵'])]), storage);
+    expect(loadPendingRecords(email, storage)).toEqual([r2]);
+
+    removePendingRecords(email, new Set([String(r2['紀錄鍵'])]), storage);
+    expect(loadPendingRecords(email, storage)).toEqual([]);
+    expect(storage.raw.has(pendingRecordsKey(email))).toBe(false);
+  });
+
+  it('ignores corrupt localStorage data safely', () => {
+    const storage = memoryStorage();
+    storage.setItem(pendingRecordsKey('bad@example.com'), '{not-json');
+    expect(loadPendingRecords('bad@example.com', storage)).toEqual([]);
+  });
+
+  it('detects family height mismatch beyond 0.05 cm tolerance', () => {
+    expect(isFamilyHeightMismatch({ 身高cm: '160' }, 175)).toBe(true);
+    expect(isFamilyHeightMismatch({ 身高cm: '160' }, 160.04)).toBe(false);
+    expect(isFamilyHeightMismatch({ 身高cm: '160' }, null)).toBe(false);
+    expect(isFamilyHeightMismatch(null, 175)).toBe(false);
+  });
+
+  it('extracts 0x1002 restore failure warning without swallowing it', () => {
+    const output = '量測時間：2026-10-01 08:00:00（台北時間）\n體重：55.0 kg\n體脂計裡的個人資料還沒改回你的（寫回後核對不符）。下次連線時會自動先改回。';
+    expect(extractRestoreWarning(output)).toBe('體脂計裡的個人資料還沒改回你的（寫回後核對不符）。下次連線時會自動先改回。');
+    expect(extractRestoreWarning('量測時間：2026-10-01 08:00:00\n體重：55.0 kg')).toBeNull();
+  });
+
+  it('formats person-specific measure button label and next-person hint', () => {
+    expect(measureButtonLabel({ 姓名: '小明' })).toBe('開始量測（小明）');
+    expect(measureButtonLabel(null)).toBe('開始量測');
+    expect(nextPersonHint).toContain('要量下一位請先切換上方量測者');
+  });
+});
+
+describe('Trend chart mobile guardrails', () => {
+  it('defaults to 5 primary metrics and clamps tooltip horizontal bounds', () => {
+    expect(PRIMARY_METRIC_COUNT).toBe(5);
+    // 320px mobile container, 140px tooltip, 8px padding -> min center 78px, max center 242px
+    expect(clampTipLeft(0.05, 320, 140, 8)).toBe(78);
+    expect(clampTipLeft(0.95, 320, 140, 8)).toBe(242);
+    expect(clampTipLeft(0.5, 320, 140, 8)).toBe(160);
+  });
+});
