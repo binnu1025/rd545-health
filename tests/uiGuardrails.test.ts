@@ -2,15 +2,18 @@ import { describe, expect, it } from 'vitest';
 import {
   addPendingRecords,
   extractRestoreWarning,
+  filterPeople,
   isFamilyHeightMismatch,
   loadPendingRecords,
   measureButtonLabel,
   nextPersonHint,
   pendingRecordsKey,
   PILL_SWITCHER_MAX,
+  recentPeople,
   removePendingRecords,
   shouldUsePillSwitcher,
 } from '../src/ui/app';
+import type { Person, SheetRecord } from '../src/storage/sheetClient';
 import { kpiDeltaText } from '../src/ui/bodyFigure';
 import { clampTipLeft, PRIMARY_METRIC_COUNT } from '../src/ui/trendChart';
 
@@ -94,5 +97,52 @@ describe('Trend chart mobile guardrails', () => {
     expect(clampTipLeft(0.05, 320, 140, 8)).toBe(78);
     expect(clampTipLeft(0.95, 320, 140, 8)).toBe(242);
     expect(clampTipLeft(0.5, 320, 140, 8)).toBe(160);
+  });
+});
+
+describe('Bottom sheet person picker helpers', () => {
+  const mkPerson = (id: string, name: string, group: string, owner = false): Person => ({
+    id,
+    群組: group,
+    姓名: name,
+    性別: 'male',
+    出生日期: '1990-01-01',
+    身高cm: '170',
+    體脂計本人: owner ? 'true' : 'false',
+  });
+
+  const samplePeople: Person[] = [
+    mkPerson('p1', '小明', '家人', true),
+    mkPerson('p2', '小美', '家人'),
+    mkPerson('p3', '阿華', '爸媽家'),
+    mkPerson('p4', 'Amy', '朋友'),
+    mkPerson('p5', '大寶', '爸媽家'),
+  ];
+
+  it('filters people by name, group, case-insensitively, and combined with group tab', () => {
+    expect(filterPeople(samplePeople, '', '全部').map(p => p.id)).toEqual(['p1', 'p2', 'p3', 'p4', 'p5']);
+    expect(filterPeople(samplePeople, '小', '全部').map(p => p.id)).toEqual(['p1', 'p2']);
+    expect(filterPeople(samplePeople, '爸媽', '全部').map(p => p.id)).toEqual(['p3', 'p5']);
+    expect(filterPeople(samplePeople, 'amy', '全部').map(p => p.id)).toEqual(['p4']);
+    expect(filterPeople(samplePeople, 'AMY', '朋友').map(p => p.id)).toEqual(['p4']);
+    expect(filterPeople(samplePeople, '小', '爸媽家')).toEqual([]);
+    expect(filterPeople(samplePeople, '大', '爸媽家').map(p => p.id)).toEqual(['p5']);
+  });
+
+  it('returns recent people deduplicated, newest-first, limited, and ignoring deleted people', () => {
+    const records: SheetRecord[] = [
+      { 紀錄鍵: 'k1', 人員id: 'p1', 量測時間: '2026-10-01T08:00:00.000Z' },
+      { 紀錄鍵: 'k2', 人員id: 'p2', 量測時間: '2026-10-03T08:00:00.000Z' },
+      { 紀錄鍵: 'k3', 人員id: 'deleted-id', 量測時間: '2026-10-09T08:00:00.000Z' },
+      { 紀錄鍵: 'k4', 人員id: 'p1', 量測時間: '2026-10-05T08:00:00.000Z' },
+      { 紀錄鍵: 'k5', 人員id: 'p3', 量測時間: '2026-10-04T08:00:00.000Z' },
+      { 紀錄鍵: 'k6', 人員id: 'p4', 量測時間: '2026-10-02T08:00:00.000Z' },
+      { 紀錄鍵: 'k7', 人員id: 'p5', 量測時間: '2026-10-06T08:00:00.000Z' },
+      { 紀錄鍵: 'k8', 人員id: 'p2', 量測時間: 'not-a-date' },
+    ];
+
+    expect(recentPeople(samplePeople, records).map(p => p.id)).toEqual(['p5', 'p1', 'p3', 'p2']);
+    expect(recentPeople(samplePeople, records, 2).map(p => p.id)).toEqual(['p5', 'p1']);
+    expect(recentPeople(samplePeople, []).map(p => p.id)).toEqual([]);
   });
 });

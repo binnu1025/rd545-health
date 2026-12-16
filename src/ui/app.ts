@@ -65,6 +65,32 @@ export function extractRestoreWarning(text: string): string | null {
 export const measureButtonLabel = (person: { 姓名: string } | null | undefined) => person ? `開始量測（${person.姓名}）` : '開始量測';
 export const PILL_SWITCHER_MAX = 6;
 export const shouldUsePillSwitcher = (count: number) => count > 0 && count <= PILL_SWITCHER_MAX;
+export function filterPeople(people: readonly Person[], query: string, group?: string | null): Person[] {
+  const q = query.trim().toLowerCase();
+  const activeGroup = group && group !== '全部' ? group : null;
+  return people.filter(p => {
+    if (activeGroup && p.群組 !== activeGroup) return false;
+    if (!q) return true;
+    return p.姓名.toLowerCase().includes(q) || p.群組.toLowerCase().includes(q);
+  });
+}
+export function recentPeople(people: readonly Person[], records: readonly SheetRecord[], limit = 4): Person[] {
+  if (limit <= 0 || !people.length || !records.length) return [];
+  const byId = new Map(people.map(p => [p.id, p]));
+  const latestAt = new Map<string, number>();
+  for (const r of records) {
+    const id = String(r['人員id'] ?? '');
+    if (!id || !byId.has(id)) continue;
+    const t = +new Date(String(r['量測時間'] ?? ''));
+    if (Number.isNaN(t)) continue;
+    const prev = latestAt.get(id);
+    if (prev === undefined || t > prev) latestAt.set(id, t);
+  }
+  return [...latestAt.entries()]
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, limit)
+    .map(([id]) => byId.get(id)!);
+}
 type ResultTab = 'detail' | 'figure' | 'trend';
 
 interface WakeLockHandle { release(): Promise<void> }
@@ -97,6 +123,7 @@ export function mountApp(root: HTMLElement, probe: BleProbe, run: Run, notify?: 
   let store: Store | null = null, offline = false, offlineSavedAt = '', needIdentity = false, askFamilyConsent = false, uuid = '', selectedId = loadSelectedPerson(), message = '', busy = false;
   let scaleProfile: ScaleProfile | null = null, stage: string | null = null, fresh: HTMLElement | null = null;
   let restoreWarning = '', exportMessage = '', activeTab: ResultTab = 'detail';
+  let closeSheet: (() => void) | null = null;
   const people = () => store?.people ?? [];
   const selected = () => people().find(p => p.id === selectedId) ?? null;
   const owner = () => people().find(isOwner) ?? null;
@@ -295,18 +322,22 @@ export function mountApp(root: HTMLElement, probe: BleProbe, run: Run, notify?: 
       : pendingCount
         ? `<div class="warn auth-banner"><p>尚有 ${pendingCount} 筆量測結果暫存在這台裝置尚未存到試算表。</p><button type="button" data-act="retry-save" ${busy ? 'disabled' : ''}>重試存檔</button></div>`
         : '';
-    const usePills = shouldUsePillSwitcher(people().length);
-    const switcherControl = usePills
-      ? `<div class="person-switcher">
-          <div class="person-switcher-head"><span class="switcher-label">量測者</span>${!offline && person ? `<button type="button" class="link edit-person-link" data-act="edit" ${busy ? 'disabled' : ''}>編輯資料</button>` : ''}</div>
-          <div class="person-pills" role="group" aria-label="選擇量測者">${people().map(x =>
-            `<button type="button" class="person-pill" data-person-id="${esc(x.id)}" aria-pressed="${x.id === person?.id ? 'true' : 'false'}" ${busy ? 'disabled' : ''}><span>${esc(x.姓名)}</span>${isOwner(x) ? '<span class="owner-tag">本人</span>' : ''}</button>`).join('')}${offline ? '' : `<button type="button" class="person-pill person-pill-add" data-act="add" ${busy ? 'disabled' : ''}>＋ 新增</button>`}</div>
-        </div>`
-      : `<label class="person-select-label">量測者<select data-field="person" ${busy ? 'disabled' : ''}>${groups.map(g => `<optgroup label="${esc(g)}">${people().filter(x => x.群組 === g).map(x =>
-          `<option value="${esc(x.id)}" ${x.id === person?.id ? 'selected' : ''}>${esc(x.姓名)}${isOwner(x) ? '（本人）' : ''}</option>`).join('')}</optgroup>`).join('')}</select></label>
-        ${offline ? '' : `<div class="person-actions">${person ? `<button type="button" class="link" data-act="edit" ${busy ? 'disabled' : ''}>編輯資料</button>` : ''}<button type="button" class="link" data-act="add" ${busy ? 'disabled' : ''}>＋ 新增家人</button></div>`}`;
+    const personBar = `<div class="person-bar-wrap">
+      <button type="button" class="person-bar" data-act="open-picker" ${busy ? 'disabled' : ''} aria-haspopup="dialog" aria-label="切換量測者">
+        <div class="person-bar-info">
+          <span class="person-bar-label">量測者</span>
+          <div class="person-bar-main">
+            <span class="person-bar-name">${esc(person?.姓名 ?? '請選擇量測者')}</span>
+            ${person?.群組 ? `<span class="person-bar-group">${esc(person.群組)}</span>` : ''}
+            ${isOwner(person) ? '<span class="owner-tag">本人</span>' : ''}
+          </div>
+        </div>
+        <span class="person-bar-action" aria-hidden="true">切換 ▾</span>
+      </button>
+      ${offline ? '' : `<div class="person-actions">${person ? `<button type="button" class="link" data-act="edit" ${busy ? 'disabled' : ''}>編輯資料</button>` : ''}<button type="button" class="link" data-act="add" ${busy ? 'disabled' : ''}>＋ 新增家人</button></div>`}
+    </div>`;
     const picker = people().length
-      ? `${switcherControl}
+      ? `${personBar}
         ${person && !complete(person) ? `<p class="warn">${esc(person.姓名)} 的資料不完整（${missing(person).join('、')}），無法依性別年齡判定標準。請按「編輯資料」補上。</p>` : ''}
         ${person ? `<form class="add" data-form="edit" hidden>${personFields(person, groups)}<div class="form-actions"><button type="submit">儲存</button>${person.體脂計本人 === 'true' ? '' : `<button type="button" class="quiet danger" data-act="delete-person">刪除 ${esc(person.姓名)}</button>`}</div></form>` : ''}
         <form class="add" data-form="member" hidden>${personFields({ 群組: groups[0] ?? '家人' }, groups)}<div class="form-actions"><button type="submit">新增</button></div></form>`
@@ -338,22 +369,201 @@ export function mountApp(root: HTMLElement, probe: BleProbe, run: Run, notify?: 
       fresh = null; message = ''; exportMessage = ''; askFamilyConsent = false;
       render();
     };
-    section.querySelector<HTMLSelectElement>('[data-field=person]')?.addEventListener('change', e => {
-      if (busy) return;
-      (e.target as HTMLSelectElement).blur();
-      switchPerson((e.target as HTMLSelectElement).value);
-    });
-    section.querySelectorAll<HTMLButtonElement>('[data-person-id]').forEach(btn => {
-      btn.addEventListener('click', () => switchPerson(btn.dataset.personId ?? null));
-    });
-    const toggle = (form: 'edit' | 'member') => () => {
+    const toggle = (form: 'edit' | 'member', forceOpen = false) => () => {
       const target = section.querySelector<HTMLFormElement>(`[data-form=${form}]`);
       if (!target) return;
-      const nextHidden = !target.hidden;
+      const nextHidden = forceOpen ? false : !target.hidden;
       const other = section.querySelector<HTMLFormElement>(`[data-form=${form === 'edit' ? 'member' : 'edit'}]`);
       if (other && !nextHidden) other.hidden = true;
       target.hidden = nextHidden;
+      if (!nextHidden) {
+        target.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+        target.querySelector<HTMLInputElement>('input')?.focus();
+      }
     };
+    const openPersonSheet = () => {
+      if (busy || !people().length) return;
+      closeSheet?.();
+      const allPeople = people();
+      const allGroups = [...new Set(allPeople.map(x => x.群組).filter(Boolean))];
+      const recents = recentPeople(allPeople, store?.records ?? [], 4);
+      let query = '';
+      let activeGroup = '全部';
+
+      const backdrop = document.createElement('div');
+      backdrop.className = 'sheet-backdrop';
+      const sheet = document.createElement('div');
+      sheet.className = 'sheet';
+      sheet.setAttribute('role', 'dialog');
+      sheet.setAttribute('aria-modal', 'true');
+      sheet.setAttribute('aria-labelledby', 'person-sheet-title');
+
+      const handle = document.createElement('div');
+      handle.className = 'sheet-handle';
+      handle.setAttribute('aria-hidden', 'true');
+
+      const header = document.createElement('div');
+      header.className = 'sheet-header';
+      header.innerHTML = `<div class="sheet-title-wrap"><h3 id="person-sheet-title">選擇量測者</h3><span class="sheet-count">${allPeople.length} 位</span></div>
+        <button type="button" class="sheet-close" aria-label="關閉">×</button>`;
+
+      const controls = document.createElement('div');
+      controls.className = 'sheet-controls';
+      const searchInput = document.createElement('input');
+      searchInput.type = 'search';
+      searchInput.className = 'sheet-search';
+      searchInput.placeholder = '搜尋姓名或群組…';
+      searchInput.autocomplete = 'off';
+      searchInput.setAttribute('aria-label', '搜尋姓名或群組');
+      controls.append(searchInput);
+
+      const groupRow = document.createElement('div');
+      groupRow.className = 'sheet-groups';
+      groupRow.setAttribute('role', 'group');
+      groupRow.setAttribute('aria-label', '依群組篩選');
+      const groupTabs = ['全部', ...allGroups];
+      const groupButtons: HTMLButtonElement[] = [];
+      for (const g of groupTabs) {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'sheet-group-pill';
+        btn.textContent = g;
+        btn.setAttribute('aria-pressed', String(g === activeGroup));
+        btn.addEventListener('click', () => {
+          activeGroup = g;
+          for (const b of groupButtons) b.setAttribute('aria-pressed', String(b.textContent === activeGroup));
+          renderSheetBody();
+        });
+        groupButtons.push(btn);
+        groupRow.append(btn);
+      }
+      controls.append(groupRow);
+
+      const body = document.createElement('div');
+      body.className = 'sheet-body';
+
+      const teardown = () => {
+        removeEventListener('keydown', onKeyDown);
+        backdrop.remove();
+        if (closeSheet === teardown) closeSheet = null;
+      };
+      const onKeyDown = (e: KeyboardEvent) => {
+        if (e.key === 'Escape') {
+          e.preventDefault();
+          teardown();
+        }
+      };
+      closeSheet = teardown;
+
+      const selectAndClose = (id: string) => {
+        teardown();
+        switchPerson(id);
+      };
+
+      const makeCard = (x: Person) => {
+        const card = document.createElement('button');
+        card.type = 'button';
+        card.className = 'person-card';
+        const isCurrent = x.id === selectedId;
+        card.setAttribute('aria-pressed', String(isCurrent));
+        card.innerHTML = `<div class="person-card-main"><span class="person-card-name">${esc(x.姓名)}</span>${isOwner(x) ? '<span class="owner-tag">本人</span>' : ''}</div>${isCurrent ? '<span class="person-card-check" aria-hidden="true">✓</span>' : ''}`;
+        card.addEventListener('click', () => selectAndClose(x.id));
+        return card;
+      };
+
+      const renderSheetBody = () => {
+        body.replaceChildren();
+        const showRecent = !query.trim() && activeGroup === '全部' && recents.length > 0;
+        if (showRecent) {
+          const recentBox = document.createElement('div');
+          recentBox.className = 'sheet-recent';
+          const label = document.createElement('div');
+          label.className = 'sheet-section-label';
+          label.textContent = '最近量過';
+          const row = document.createElement('div');
+          row.className = 'sheet-recent-row';
+          for (const r of recents) {
+            const pill = document.createElement('button');
+            pill.type = 'button';
+            pill.className = 'recent-pill';
+            pill.setAttribute('aria-pressed', String(r.id === selectedId));
+            pill.innerHTML = `<span>${esc(r.姓名)}</span>${isOwner(r) ? '<span class="owner-tag">本人</span>' : ''}`;
+            pill.addEventListener('click', () => selectAndClose(r.id));
+            row.append(pill);
+          }
+          recentBox.append(label, row);
+          body.append(recentBox);
+        }
+
+        const filtered = filterPeople(allPeople, query, activeGroup);
+        if (!filtered.length) {
+          const empty = document.createElement('p');
+          empty.className = 'sheet-empty';
+          empty.textContent = '找不到符合的量測者';
+          body.append(empty);
+          return;
+        }
+
+        if (activeGroup === '全部') {
+          const grouped = new Map<string, Person[]>();
+          for (const x of filtered) {
+            const key = x.群組 || '未分類';
+            const list = grouped.get(key);
+            if (list) list.push(x);
+            else grouped.set(key, [x]);
+          }
+          for (const [groupName, items] of grouped) {
+            const grp = document.createElement('div');
+            grp.className = 'sheet-group-section';
+            const title = document.createElement('div');
+            title.className = 'sheet-group-title';
+            title.innerHTML = `<span>${esc(groupName)}</span><span class="sheet-group-count">${items.length}</span>`;
+            const grid = document.createElement('div');
+            grid.className = 'sheet-grid';
+            for (const x of items) grid.append(makeCard(x));
+            grp.append(title, grid);
+            body.append(grp);
+          }
+        } else {
+          const grid = document.createElement('div');
+          grid.className = 'sheet-grid';
+          for (const x of filtered) grid.append(makeCard(x));
+          body.append(grid);
+        }
+      };
+
+      searchInput.addEventListener('input', () => {
+        query = searchInput.value;
+        renderSheetBody();
+      });
+
+      header.querySelector<HTMLButtonElement>('.sheet-close')?.addEventListener('click', teardown);
+      backdrop.addEventListener('click', e => {
+        if (e.target === backdrop) teardown();
+      });
+      addEventListener('keydown', onKeyDown);
+
+      sheet.append(handle, header, controls, body);
+      if (!offline) {
+        const footer = document.createElement('div');
+        footer.className = 'sheet-footer';
+        const addBtn = document.createElement('button');
+        addBtn.type = 'button';
+        addBtn.className = 'sheet-add-btn';
+        addBtn.textContent = '＋ 新增家人';
+        addBtn.addEventListener('click', () => {
+          teardown();
+          toggle('member', true)();
+        });
+        footer.append(addBtn);
+        sheet.append(footer);
+      }
+
+      backdrop.append(sheet);
+      document.body.append(backdrop);
+      renderSheetBody();
+    };
+    on('open-picker', openPersonSheet);
     on('reauth', () => void reSignIn());
     on('retry-save', () => void act(flushPendingRecords));
     on('add', toggle('member'));
@@ -575,6 +785,7 @@ export function mountApp(root: HTMLElement, probe: BleProbe, run: Run, notify?: 
   });
 
   function render() {
+    closeSheet?.();
     if (offline && store) homeView();
     else if (!store) signInView();
     else { homeView(); if (isSignedIn()) keepOfflineCopy(); }
